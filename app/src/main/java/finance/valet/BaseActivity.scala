@@ -368,14 +368,18 @@ trait BaseActivity extends AppCompatActivity { me =>
     shareAction.setType("text/plain").putExtra(Intent.EXTRA_TEXT, text)
   }
 
-  def viewRecoveryCode: Unit = WalletApp.extDataBag.tryGetSecret match {
+  // Words are only loaded while they are shown, a given function gets them once user has closed the dialog
+  def viewRecoveryCode(afterDismiss: List[String] => Unit): Unit = WalletApp.extDataBag.tryGetSecret match {
     case Failure(error) => me onFail error
 
     case Success(secret) =>
       val content = new TitleView(me getString settings_view_revocery_phrase_ext)
       getWindow.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
       new AlertDialog.Builder(me).setView(content.asDefView).show setOnDismissListener new DialogInterface.OnDismissListener {
-        override def onDismiss(dialog: DialogInterface): Unit = getWindow.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        override def onDismiss(dialog: DialogInterface): Unit = {
+          getWindow.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+          afterDismiss(secret.mnemonic)
+        }
       }
 
       // Seed words are display-only here and must never end up in the clipboard
@@ -383,8 +387,6 @@ trait BaseActivity extends AppCompatActivity { me =>
         val item = s"<font color=$cardZero>${mnemonicIndex + 1}</font> $mnemonicWord"
         addFlowChip(content.flow, item, R.drawable.border_green, _ => ())
       }
-
-      if (!WalletApp.recoveryPhraseViewed) WalletApp.app.prefs.edit.putBoolean(WalletApp.RECOVERY_PHRASE_VIEWED, true).apply
   }
 
   // Snackbar

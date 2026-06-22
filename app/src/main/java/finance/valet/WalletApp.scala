@@ -90,7 +90,7 @@ object WalletApp {
   final val GAP_LIMIT = "gapLimit"
   final val DEFAULT_GAP_LIMIT = 10
   final val HIDE_ZERO_OUTPUTS = "hideZeroOutputs"
-  final val RECOVERY_PHRASE_VIEWED = "recoveryPhraseViewed"
+  final val SEED_BACKUP_CONFIRMED = "seedBackupConfirmed"
   final val CUSTOM_SIGNET = "customSignet"
   // Signet chain of the local chain data and channels: MUTINYNET_ID, or CUSTOM_SIGNET_ID_PREFIX with the Electrum server of a custom signet
   final val SIGNET_CHAIN_DATA = "signetChainData"
@@ -106,7 +106,7 @@ object WalletApp {
   def showCommunity: Boolean = app.prefs.getBoolean(SHOW_COMMUNITY, true)
   def gapLimit: Int = app.prefs.getInt(GAP_LIMIT, DEFAULT_GAP_LIMIT)
   def hideZeroOutputs: Boolean = app.prefs.getBoolean(HIDE_ZERO_OUTPUTS, true)
-  def recoveryPhraseViewed: Boolean = app.prefs.getBoolean(RECOVERY_PHRASE_VIEWED, false)
+  def seedBackupConfirmed: Boolean = app.prefs.getBoolean(SEED_BACKUP_CONFIRMED, false)
   def customSignet: Boolean = app.prefs.getBoolean(CUSTOM_SIGNET, false)
 
   final val CHECKED_BUTTONS = "checkedButtons"
