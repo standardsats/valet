@@ -310,6 +310,11 @@
     <string name="settings_export_state_failed">Could not export wallet state: %1$s</string>
     <string name="error_no_document_picker">No app to pick a file is available on this device</string>
 
+    <string name="seed_confirm_title">Confirm your backup</string>
+    <string name="seed_confirm_word_hint">Word #%1$d</string>
+    <string name="seed_confirm_wrong">Incorrect word</string>
+    <string name="seed_confirm_success">Backup confirmed</string>
+
     <string name="settings_backup_location">Where to store local backup</string>
     <string name="settings_backup_location_too_old">Android version is too old to select directory</string>
     <string name="settings_choose_directory">Choose directory</string>

@@ -60,7 +60,7 @@ import scala.collection.JavaConverters._
 import scala.concurrent.ExecutionContext.Implicits.global
 import scala.concurrent.duration._
 import scala.concurrent.{Await, Future}
-import scala.util.{Success, Try}
+import scala.util.{Random, Success, Try}
 
 
 object HubActivity {
@@ -1357,8 +1357,6 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
     try checkExternalData(noneRunnable) catch none
     try Rx.ioQueue.foreach(_ => refreshPendingTxStatuses, none) catch none
     try LNParams.fiatRates.updateIfStale catch none
-    // Recovery phrase could have been viewed in settings
-    try paymentAdapterDataChanged.run catch none
     super.onResume
   }
 
@@ -1605,7 +1603,7 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
       if checkedButtonTags.contains(buttonTag)
     } walletCards.toggleGroup.check(itemId)
 
-    walletCards.recoveryPhrase setOnClickListener onButtonTap(runAnd(viewRecoveryCode)(paymentAdapterDataChanged.run))
+    walletCards.recoveryPhrase setOnClickListener onButtonTap(me viewRecoveryCode confirmSeedBackup)
     walletCards.fiatUnitPriceAndChange setOnClickListener onButtonTap(LNParams.fiatRates.updateNow)
     walletCards.toggleGroup addOnButtonCheckedListener new OnButtonCheckedListener {
       def onButtonChecked(group: MaterialButtonToggleGroup, checkId: Int, isChecked: Boolean): Unit = {
@@ -2439,8 +2437,36 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
     setVis(isVisible = relayedPreimageInfos.nonEmpty, walletCards.relayedPayments)
     setVis(isVisible = lnUrlPayLinks.nonEmpty, walletCards.payMarketLinks)
     setVis(isVisible = hasItems && !isSearchOn, walletCards.listCaption)
-    setVis(isVisible = !hasItems && !WalletApp.recoveryPhraseViewed, walletCards.recoveryPhrase)
+    setVis(isVisible = !WalletApp.seedBackupConfirmed, walletCards.recoveryPhrase)
     paymentsAdapter.notifyDataSetChanged
+  }
+
+  def confirmSeedBackup(words: List[String]): Unit = {
+    val positions = Random.shuffle(words.indices.toList).take(3).sorted
+
+    val content = new TitleView(me getString seed_confirm_title)
+    val fields = positions.map { idx =>
+      val (container, extraInputLayout, extraInput) = singleInputPopup
+      extraInputLayout.setHint(getString(seed_confirm_word_hint).format(idx + 1))
+      content.view.addView(container)
+      (idx, extraInputLayout, extraInput)
+    }
+
+    val builder = new AlertDialog.Builder(me).setView(content.asDefView)
+    mkCheckForm(alert => {
+      val allCorrect = fields.forall { case (idx, _, input) =>
+        input.getText.toString.trim.equalsIgnoreCase(words(idx))
+      }
+
+      if (allCorrect) {
+        WalletApp.app.prefs.edit.putBoolean(WalletApp.SEED_BACKUP_CONFIRMED, true).commit
+        setVis(isVisible = false, walletCards.recoveryPhrase)
+        alert.dismiss
+        snack(walletCards.recoveryPhrase, me getString seed_confirm_success, dialog_ok, _.dismiss)
+      } else fields.foreach { case (_, extraInputLayout, input) =>
+        extraInputLayout.setError(if (input.getText.toString.trim.isEmpty) null else me getString seed_confirm_wrong)
+      }
+    }, none, builder, dialog_ok, dialog_cancel)
   }
 
   // Payment actions

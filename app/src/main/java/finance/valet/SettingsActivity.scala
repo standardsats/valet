@@ -421,7 +421,7 @@ class SettingsActivity extends BaseCheckActivity with HasTypicalChainFee with Ch
 
   lazy private[this] val viewCode = new SettingsHolder(me) {
     setVisMany(false -> settingsCheck, false -> settingsInfo)
-    view setOnClickListener onButtonTap(viewRecoveryCode)
+    view setOnClickListener onButtonTap(me viewRecoveryCode none)
     settingsTitle.setText(settings_view_revocery_phrase)
     override def updateView: Unit = none
   }
