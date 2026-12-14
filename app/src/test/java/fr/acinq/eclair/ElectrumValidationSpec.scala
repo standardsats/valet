@@ -15,6 +15,23 @@ import org.junit.Test
 import scodec.bits._
 
 class ElectrumValidationSpec {
+  @Test
+  def matchingDerivationPathReturnsItsPrivateKey: Unit = {
+    val master = generate(ByteVector.fill(32)(1))
+    val key = publicKey(derivePrivateKey(master, KeyPath("m/0")))
+
+    assertEquals(key.publicKey, ElectrumWalletType.derivePrivateKeyChecked(master, key).publicKey)
+  }
+
+  @Test(expected = classOf[IllegalArgumentException])
+  def mismatchingDerivationPathIsRejected: Unit = {
+    val master = generate(ByteVector.fill(32)(1))
+    val key = publicKey(derivePrivateKey(master, KeyPath("m/0")))
+    val stalePath = key.copy(path = KeyPath("m/1"))
+
+    ElectrumWalletType.derivePrivateKeyChecked(master, stalePath)
+  }
+
   // 4 version + 1 + 41 input + 1 + 13 output + 4 locktime = 64 bytes, the same size as an inner node of a merkle proof
   val tx64: Transaction = Transaction(version = 1, txIn = TxIn(OutPoint(ByteVector32.One, 0), ByteVector.empty, 0xffffffffL) :: Nil, txOut = TxOut(Satoshi(1000L), hex"51515151") :: Nil, lockTime = 0L)
 
