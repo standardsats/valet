@@ -1,7 +1,7 @@
 {
-  description = "APK / binary inspection toolbox (nixpkgs 26.05)";
+  description = "Reproducible Valet Android build environment";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
   outputs = { self, nixpkgs }:
     let
@@ -19,18 +19,19 @@
 
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f (pkgsFor system));
 
+      androidCompositionFor = pkgs: pkgs.androidenv.composeAndroidPackages {
+        buildToolsVersions = [ "36.0.0" ];
+        platformVersions = [ "37.1" ];
+        includeEmulator = false;
+        includeSystemImages = false;
+        includeNDK = false;
+        includeSources = false;
+      };
+
       toolsFor = pkgs:
         let
-          buildToolsVersion = "34.0.0";
-
-          androidComposition = pkgs.androidenv.composeAndroidPackages {
-            buildToolsVersions = [ buildToolsVersion ];
-            platformVersions = [ ];
-            includeEmulator = false;
-            includeSystemImages = false;
-            includeNDK = false;
-            includeSources = false;
-          };
+          buildToolsVersion = "36.0.0";
+          androidComposition = androidCompositionFor pkgs;
 
           buildTools = builtins.head androidComposition.build-tools;
 
@@ -43,6 +44,8 @@
           '';
         in
         [
+          androidComposition.androidsdk
+          pkgs.jdk11
           pkgs.aapt        # aapt/aapt2 (standalone, free build from AOSP)
           pkgs.apksigner   # sign / verify APKs
           pkgs.apksigcopier
@@ -54,15 +57,26 @@
         ];
     in
     {
-      devShells = forAllSystems (pkgs: {
-        default = pkgs.mkShellNoCC {
-          packages = toolsFor pkgs;
+      devShells = forAllSystems (pkgs:
+        let
+          androidSdk = (androidCompositionFor pkgs).androidsdk;
+        in
+        {
+          default = pkgs.mkShellNoCC {
+            packages = toolsFor pkgs;
+            ANDROID_HOME = "${androidSdk}/libexec/android-sdk";
+            ANDROID_SDK_ROOT = "${androidSdk}/libexec/android-sdk";
+            JAVA_HOME = "${pkgs.jdk21}";
+            JAVA11_ROOT = "${pkgs.jdk11}";
+            GRADLE_OPTS = "-Dorg.gradle.project.android.aapt2FromMavenOverride=${pkgs.aapt}/bin/aapt2";
 
-          shellHook = ''
-            echo "apk-tools: aapt apksigner dexdump bat dos2unix unzip diffoscope"
-          '';
-        };
-      });
+            shellHook = ''
+              echo "android-sdk: API 37.1, build-tools 36.0.0"
+              echo "java-toolchain: JDK 11 available for Scala"
+              echo "apk-tools: aapt apksigner dexdump bat dos2unix unzip diffoscope"
+            '';
+          };
+        });
 
       # `nix build` / `nix profile install .` gives the same set as a single env
       packages = forAllSystems (pkgs: {
