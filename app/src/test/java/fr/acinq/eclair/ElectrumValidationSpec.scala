@@ -16,20 +16,31 @@ import scodec.bits._
 
 class ElectrumValidationSpec {
   @Test
-  def matchingDerivationPathReturnsItsPrivateKey: Unit = {
+  def signTransactionWithMatchingDerivationPathProducesValidSpend: Unit = {
     val master = generate(ByteVector.fill(32)(1))
-    val key = publicKey(derivePrivateKey(master, KeyPath("m/0")))
+    val account = derivePrivateKey(master, KeyPath("m/84'/0'/0'"))
+    val key = publicKey(derivePrivateKey(master, KeyPath("m/84'/0'/0'/0/0")))
+    val wallet = new ElectrumWallet84(Some(AccountAndXPrivKey(account, master)), publicKey(account), Block.LivenetGenesisBlock.hash)
+    val item = ElectrumClient.UnspentItem(ByteVector32.One, 0, 100000L, 0L)
+    val previousOutput = TxOut(item.value.sat, Script.write(Script pay2wpkh key.publicKey))
+    val tx = Transaction(version = 2, txIn = TxIn(item.outPoint, ByteVector.empty, 0xfffffffdL) :: Nil, txOut = TxOut(Satoshi(90000L), Script.write(Script pay2wpkh key.publicKey)) :: Nil, lockTime = 0L)
 
-    assertEquals(key.publicKey, ElectrumWalletType.derivePrivateKeyChecked(master, key).publicKey)
+    val signed = wallet.signTransaction(Utxo(key, item) :: Nil, tx)
+
+    Transaction.correctlySpends(signed, Map(item.outPoint -> previousOutput), ScriptFlags.STANDARD_SCRIPT_VERIFY_FLAGS)
   }
 
   @Test(expected = classOf[IllegalArgumentException])
-  def mismatchingDerivationPathIsRejected: Unit = {
+  def signTransactionWithMismatchingDerivationPathIsRejected: Unit = {
     val master = generate(ByteVector.fill(32)(1))
-    val key = publicKey(derivePrivateKey(master, KeyPath("m/0")))
-    val stalePath = key.copy(path = KeyPath("m/1"))
+    val account = derivePrivateKey(master, KeyPath("m/84'/0'/0'"))
+    val key = publicKey(derivePrivateKey(master, KeyPath("m/84'/0'/0'/0/0")))
+    val stalePath = key.copy(path = KeyPath("m/84'/0'/0'/0/1"))
+    val wallet = new ElectrumWallet84(Some(AccountAndXPrivKey(account, master)), publicKey(account), Block.LivenetGenesisBlock.hash)
+    val item = ElectrumClient.UnspentItem(ByteVector32.One, 0, 100000L, 0L)
+    val tx = Transaction(version = 2, txIn = TxIn(item.outPoint, ByteVector.empty, 0xfffffffdL) :: Nil, txOut = TxOut(Satoshi(90000L), Script.write(Script pay2wpkh key.publicKey)) :: Nil, lockTime = 0L)
 
-    ElectrumWalletType.derivePrivateKeyChecked(master, stalePath)
+    wallet.signTransaction(Utxo(stalePath, item) :: Nil, tx)
   }
 
   // 4 version + 1 + 41 input + 1 + 13 output + 4 locktime = 64 bytes, the same size as an inner node of a merkle proof
