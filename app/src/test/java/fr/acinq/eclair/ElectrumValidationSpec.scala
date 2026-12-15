@@ -43,6 +43,20 @@ class ElectrumValidationSpec {
     wallet.signTransaction(Utxo(stalePath, item) :: Nil, tx)
   }
 
+  @Test
+  def watchingWalletFillsDummyWitnessForHardwareSigning: Unit = {
+    val master = generate(ByteVector.fill(32)(1))
+    val account = derivePrivateKey(master, KeyPath("m/84'/0'/0'"))
+    val key = publicKey(derivePrivateKey(master, KeyPath("m/84'/0'/0'/0/0")))
+    val wallet = new ElectrumWallet84(None, publicKey(account), Block.LivenetGenesisBlock.hash)
+    val item = ElectrumClient.UnspentItem(ByteVector32.One, 0, 100000L, 0L)
+    val tx = Transaction(version = 2, txIn = TxIn(item.outPoint, ByteVector.empty, 0xfffffffdL) :: Nil, txOut = TxOut(Satoshi(90000L), Script.write(Script pay2wpkh key.publicKey)) :: Nil, lockTime = 0L)
+
+    val signed = wallet.signTransaction(Utxo(key, item) :: Nil, tx)
+
+    assertEquals(key.publicKey.value, signed.txIn.head.witness.stack.last)
+  }
+
   // 4 version + 1 + 41 input + 1 + 13 output + 4 locktime = 64 bytes, the same size as an inner node of a merkle proof
   val tx64: Transaction = Transaction(version = 1, txIn = TxIn(OutPoint(ByteVector32.One, 0), ByteVector.empty, 0xffffffffL) :: Nil, txOut = TxOut(Satoshi(1000L), hex"51515151") :: Nil, lockTime = 0L)
 
