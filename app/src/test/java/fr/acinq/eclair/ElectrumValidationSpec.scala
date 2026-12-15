@@ -44,6 +44,20 @@ class ElectrumValidationSpec {
   }
 
   @Test
+  def everySigningWalletTypeRejectsMismatchingDerivationPath: Unit = {
+    val master = generate(ByteVector.fill(32)(1))
+    val item = ElectrumClient.UnspentItem(ByteVector32.One, 0, 100000L, 0L)
+    val tx = Transaction(version = 2, txIn = TxIn(item.outPoint, ByteVector.empty, 0xfffffffdL) :: Nil, txOut = TxOut(Satoshi(90000L), hex"51") :: Nil, lockTime = 0L)
+
+    for (tag <- EclairWallet.BIP32 :: EclairWallet.BIP44 :: EclairWallet.BIP49 :: EclairWallet.BIP84 :: Nil) {
+      val wallet = ElectrumWalletType.makeSigningType(tag, master, Block.LivenetGenesisBlock.hash)
+      val stalePath = derivePublicKey(wallet.accountMaster, 0L).copy(path = derivePublicKey(wallet.accountMaster, 1L).path)
+      val rejected = scala.util.Try(wallet.signTransaction(Utxo(stalePath, item) :: Nil, tx)).failed.toOption.exists(_.isInstanceOf[IllegalArgumentException])
+      assertTrue(s"$tag signed with a mismatching path", rejected)
+    }
+  }
+
+  @Test
   def watchingWalletFillsDummyWitnessForHardwareSigning: Unit = {
     val master = generate(ByteVector.fill(32)(1))
     val account = derivePrivateKey(master, KeyPath("m/84'/0'/0'"))
