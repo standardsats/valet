@@ -12,12 +12,6 @@ import scala.util.Try
 
 
 object ElectrumWalletType {
-  def derivePrivateKeyChecked(master: ExtendedPrivateKey, key: ExtendedPublicKey): ExtendedPrivateKey = {
-    val derived = derivePrivateKey(master, key.path)
-    require(derived.publicKey == key.publicKey, s"UTXO key/path mismatch at ${key.path}")
-    derived
-  }
-
   def makeSigningType(tag: String, master: ExtendedPrivateKey, chainHash: ByteVector32): ElectrumWalletType = tag match {
     case EclairWallet.BIP32 => makeSigningType(tag, xPriv32(master, chainHash), chainHash)
     case EclairWallet.BIP44 => makeSigningType(tag, xPriv44(master, chainHash), chainHash)
@@ -85,6 +79,15 @@ abstract class ElectrumWalletType {
     Script.write(scriptProgram)
   }
 
+  // Watching wallets sign with a dummy key so fee and PSBT building see a full-size witness
+  def signingKey(key: ExtendedPublicKey): PrivateKey = secrets match {
+    case Some(accountAndXPriv) =>
+      val derived = derivePrivateKey(accountAndXPriv.master, key.path)
+      require(derived.publicKey == key.publicKey, s"UTXO key/path mismatch at ${key.path}")
+      derived.privateKey
+    case None => derivePrivateKey(fr.acinq.eclair.dummyExtPrivKey, key.path).privateKey
+  }
+
   private[this] val privateKeys = TrieMap.empty[(PublicKey, Long), Option[PrivateKey]]
 
   // Channels use one of our wallet keys as a static payment basepoint, its private key is needed to sweep an anchor channel's to_remote output
@@ -132,7 +135,7 @@ class ElectrumWallet44(val secrets: Option[AccountAndXPrivKey], val xPub: Extend
       (txIn, idx) <- tx.txIn.zipWithIndex
       utxo <- usableUtxos.find(_.item.outPoint == txIn.outPoint)
       previousOutputScript = Script.pay2pkh(pubKey = utxo.key.publicKey)
-      privateKey = ElectrumWalletType.derivePrivateKeyChecked(secrets.map(_.master).getOrElse(fr.acinq.eclair.dummyExtPrivKey), utxo.key).privateKey
+      privateKey = signingKey(utxo.key)
       sig = Transaction.signInput(tx, idx, previousOutputScript, SIGHASH_ALL, utxo.item.value.sat, SigVersion.SIGVERSION_BASE, privateKey)
       sigScript = Script.write(OP_PUSHDATA(sig) :: OP_PUSHDATA(utxo.key.publicKey) :: Nil)
     } yield txIn.copy(signatureScript = sigScript)
@@ -181,7 +184,7 @@ class ElectrumWallet49(val secrets: Option[AccountAndXPrivKey], val xPub: Extend
       (txIn, idx) <- tx.txIn.zipWithIndex
       utxo <- usableUtxos.find(_.item.outPoint == txIn.outPoint)
       pubKeyScript = Script.write(Script pay2wpkh utxo.key.publicKey)
-      privateKey = ElectrumWalletType.derivePrivateKeyChecked(secrets.map(_.master).getOrElse(fr.acinq.eclair.dummyExtPrivKey), utxo.key).privateKey
+      privateKey = signingKey(utxo.key)
       sig = Transaction.signInput(tx, idx, Script.pay2pkh(utxo.key.publicKey), SIGHASH_ALL, utxo.item.value.sat, SigVersion.SIGVERSION_WITNESS_V0, privateKey)
     } yield txIn.copy(signatureScript = Script.write(OP_PUSHDATA(pubKeyScript) :: Nil), witness = ScriptWitness(sig :: utxo.key.publicKey.value :: Nil))
     tx.copy(txIn = txIn1)
@@ -208,7 +211,7 @@ class ElectrumWallet84(val secrets: Option[AccountAndXPrivKey], val xPub: Extend
     val txIn1 = for {
       (txIn, idx) <- tx.txIn.zipWithIndex
       utxo <- usableUtxos.find(_.item.outPoint == txIn.outPoint)
-      privateKey = ElectrumWalletType.derivePrivateKeyChecked(secrets.map(_.master).getOrElse(fr.acinq.eclair.dummyExtPrivKey), utxo.key).privateKey
+      privateKey = signingKey(utxo.key)
       sig = Transaction.signInput(tx, idx, Script.pay2pkh(utxo.key.publicKey), SIGHASH_ALL, utxo.item.value.sat, SigVersion.SIGVERSION_WITNESS_V0, privateKey)
     } yield txIn.copy(witness = ScriptWitness(sig :: utxo.key.publicKey.value :: Nil), signatureScript = ByteVector.empty)
     tx.copy(txIn = txIn1)
