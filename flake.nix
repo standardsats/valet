@@ -19,8 +19,10 @@
 
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f (pkgsFor system));
 
+      buildToolsVersion = "36.0.0";
+
       androidCompositionFor = pkgs: pkgs.androidenv.composeAndroidPackages {
-        buildToolsVersions = [ "36.0.0" ];
+        buildToolsVersions = [ buildToolsVersion ];
         platformVersions = [ "37.1" ];
         includeEmulator = false;
         includeSystemImages = false;
@@ -30,7 +32,6 @@
 
       toolsFor = pkgs:
         let
-          buildToolsVersion = "36.0.0";
           androidComposition = androidCompositionFor pkgs;
 
           buildTools = builtins.head androidComposition.build-tools;
