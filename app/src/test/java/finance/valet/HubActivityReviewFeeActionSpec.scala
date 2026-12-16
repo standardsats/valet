@@ -2,6 +2,10 @@ package finance.valet
 
 import fr.acinq.bitcoin._
 import fr.acinq.bitcoin.Crypto.PublicKey
+import fr.acinq.eclair.blockchain.BroadcastResult
+import fr.acinq.eclair.blockchain.bitcoind.rpc.Error
+import fr.acinq.eclair.blockchain.electrum.ElectrumWallet
+import fr.acinq.eclair.blockchain.fee.FeeratePerKw
 import org.junit.Assert.{assertFalse, assertTrue}
 import org.junit.Test
 import scodec.bits.ByteVector
@@ -50,5 +54,124 @@ class HubActivityReviewFeeActionSpec {
       approvedGenerationAndFingerprint = approved,
       tx = mutatedTx
     ))
+  }
+
+  @Test
+  def generationLeftDiagnosticContainsFlowRateAndCodeOnly: Unit = {
+    val diag = HubActivity.rbfGenerationDiagnostic(
+      flow = "boost",
+      previousTxid = tx.txid,
+      requestedRate = FeeratePerKw(250.sat),
+      result = Left(ElectrumWallet.PARENTS_MISSING)
+    )
+
+    assertTrue(diag.contains("flow=boost"))
+    assertTrue(diag.contains("requested_sat_vb=1"))
+    assertTrue(diag.contains("stage=generation-left"))
+    assertTrue(diag.contains("code=parents-missing"))
+  }
+
+  @Test
+  def generationDiagnosticFlagsUnchangedGeneratedTxidSafely: Unit = {
+    val generated = ElectrumWallet.SendAllResponse(
+      pubKeyScriptToAmount = Map.empty,
+      data = null,
+      tx = tx,
+      fee = 120L.sat
+    )
+
+    val diag = HubActivity.rbfGenerationDiagnostic(
+      flow = "boost",
+      previousTxid = tx.txid,
+      requestedRate = FeeratePerKw(250.sat),
+      result = Right(generated)
+    )
+
+    assertTrue(diag.contains("stage=generated"))
+    assertTrue(diag.contains("same_txid=true"))
+  }
+
+  @Test
+  def generationExceptionDiagnosticContainsErrorClassNotMessage: Unit = {
+    val diag = HubActivity.rbfGenerationExceptionDiagnostic(
+      flow = "cancel",
+      previousTxid = tx.txid,
+      requestedRate = FeeratePerKw(500.sat),
+      error = new IllegalStateException("contains user text")
+    )
+
+    assertTrue(diag.contains("stage=generation-exception"))
+    assertTrue(diag.contains("error_class=IllegalStateException"))
+    assertFalse(diag.contains("contains user text"))
+  }
+
+  @Test
+  def stageExceptionDiagnosticAttributesPrecheckBroadcastAndStorage: Unit = {
+    val precheck = HubActivity.rbfStageExceptionDiagnostic(
+      flow = "boost",
+      stage = "precheck",
+      previousTxid = tx.txid,
+      requestedRate = FeeratePerKw(250.sat),
+      error = new IllegalArgumentException("sensitive text")
+    )
+    assertTrue(precheck.contains("stage=precheck-exception"))
+    assertFalse(precheck.contains("sensitive text"))
+
+    val broadcast = HubActivity.rbfStageExceptionDiagnostic(
+      flow = "boost",
+      stage = "broadcast",
+      previousTxid = tx.txid,
+      requestedRate = FeeratePerKw(500.sat),
+      error = new RuntimeException("backend detail")
+    )
+    assertTrue(broadcast.contains("stage=broadcast-exception"))
+    assertTrue(broadcast.contains("error_class=RuntimeException"))
+    assertFalse(broadcast.contains("backend detail"))
+
+    val storage = HubActivity.rbfStageExceptionDiagnostic(
+      flow = "cancel",
+      stage = "storage",
+      previousTxid = tx.txid,
+      requestedRate = FeeratePerKw(1000.sat),
+      error = new IllegalStateException("db detail")
+    )
+    assertTrue(storage.contains("stage=storage-exception"))
+    assertTrue(storage.contains("flow=cancel"))
+    assertFalse(storage.contains("db detail"))
+  }
+
+  @Test
+  def broadcastDiagnosticsCoverAcceptedRejectedAndUnknownWithoutRawReason: Unit = {
+    val accepted = HubActivity.rbfBroadcastDiagnostic(
+      flow = "boost",
+      previousTxid = tx.txid,
+      candidateTxid = tx.txid,
+      requestedRate = FeeratePerKw(250.sat),
+      result = BroadcastResult.Sent
+    )
+    assertTrue(accepted.contains("outcome=accepted"))
+    assertTrue(accepted.contains("same_txid=true"))
+
+    val rejected = HubActivity.rbfBroadcastDiagnostic(
+      flow = "boost",
+      previousTxid = tx.txid,
+      candidateTxid = ByteVector32.One,
+      requestedRate = FeeratePerKw(500.sat),
+      result = BroadcastResult.fromError(Error(26, "min relay fee not met, paid 152 < 153"))
+    )
+    assertTrue(rejected.contains("outcome=rejected"))
+    assertTrue(rejected.contains("rejection_type=min-relay-fee"))
+    assertTrue(rejected.contains("required_total_fee_sat=153"))
+
+    val unknown = HubActivity.rbfBroadcastDiagnostic(
+      flow = "cancel",
+      previousTxid = tx.txid,
+      candidateTxid = ByteVector32.Zeroes,
+      requestedRate = FeeratePerKw(1000.sat),
+      result = BroadcastResult.fromError(Error(-32603, "temporary backend issue"))
+    )
+    assertTrue(unknown.contains("outcome=unknown"))
+    assertTrue(unknown.contains("kind=Transport"))
+    assertFalse(unknown.contains("temporary backend issue"))
   }
 }
