@@ -6,10 +6,13 @@ import fr.acinq.eclair.blockchain.BroadcastResult
 import fr.acinq.eclair.blockchain.bitcoind.rpc.Error
 import fr.acinq.eclair.blockchain.electrum.ElectrumWallet
 import fr.acinq.eclair.blockchain.fee.FeeratePerKw
-import org.junit.Assert.{assertFalse, assertTrue}
+import org.junit.Assert.{assertEquals, assertFalse, assertTrue}
 import org.junit.Test
 import scodec.bits.ByteVector
 
+import scala.concurrent.duration._
+import scala.concurrent.{Await, Future}
+import scala.util.Try
 class HubActivityReviewFeeActionSpec {
   private val script = Script.write(Script.pay2wpkh(PublicKey.fromBin(ByteVector.fromValidHex("02" + "11" * 32), checkValid = false)))
   private val input = TxIn(OutPoint(ByteVector32.One, 0), ByteVector.empty, 0xfffffffdL, ScriptWitness.empty)
@@ -138,6 +141,26 @@ class HubActivityReviewFeeActionSpec {
     assertTrue(storage.contains("stage=storage-exception"))
     assertTrue(storage.contains("flow=cancel"))
     assertFalse(storage.contains("db detail"))
+  }
+
+  @Test
+  def precheckFailureLogsOnlyPrecheckAndSkipsGeneration: Unit = {
+    val stages = scala.collection.mutable.ArrayBuffer.empty[String]
+    @volatile var generationCalled = false
+
+    val routed = HubActivity.rbfRouteAfterPrecheck(
+      checked = Future.failed[Int](new IllegalStateException("precheck-failed")),
+      generation = {
+        generationCalled = true
+        Future.successful(42)
+      },
+      onPrecheckError = _ => stages += "precheck",
+      onGenerationError = _ => stages += "generation"
+    )
+
+    assertTrue(Try(Await.result(routed, 1.second)).isFailure)
+    assertFalse(generationCalled)
+    assertEquals(List("precheck"), stages.toList)
   }
 
   @Test
