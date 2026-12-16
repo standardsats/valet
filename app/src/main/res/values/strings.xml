@@ -106,8 +106,20 @@
     <string name="dialog_send_btc_confirm_amount">Send amount</string>
     <string name="dialog_send_btc_confirm_fiat">Fiat value</string>
     <string name="dialog_send_btc_confirm_fee">Chain fee</string>
+    <string name="dialog_send_btc_confirm_rate">Selected rate</string>
+    <string name="dialog_send_btc_confirm_vsize">Candidate vsize</string>
+    <string name="dialog_send_btc_policy_unknown">Policy: unknown</string>
     <string name="dialog_send_btc_confirm_destination">Destination</string>
     <string name="dialog_send_btc_confirm_destinations">Destinations</string>
+    <string name="dialog_send_btc_pending_unknown">Broadcast status is unknown. Review transaction status before trying again.</string>
+    <string name="dialog_send_btc_pending_unknown_detail">Pending txid: %1$s</string>
+    <string name="dialog_send_btc_pending_unknown_clear">I reviewed status, allow retry</string>
+    <string name="dialog_send_btc_pending_unknown_clear_notice">Clearing this gate does not cancel any transaction. Confirm only after checking transaction status.</string>
+    <string name="dialog_send_btc_store_warning">Could not safely update local pending-broadcast state: %1$s</string>
+    <string name="dialog_send_btc_min_relay_required_total">Server-reported minimum TOTAL fee for this rejected candidate: %1$s sat</string>
+    <string name="dialog_send_btc_review_fee">Review fee</string>
+    <string name="dialog_send_btc_review_changed">Transaction details changed. Review the draft before sending.</string>
+    <string name="dialog_send_btc_resign_required">Transaction changed and must be signed again.</string>
     <string name="dialog_send_btc_to_prefix">to address</string>
 
     <string name="dialog_send_ln"><![CDATA[Send <b>Lightning</b> payment%1$s]]></string>
