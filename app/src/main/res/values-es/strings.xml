@@ -467,4 +467,16 @@
     <string name="settings_sync_chain">Sincronizar cadena</string>
     <string name="settings_sync_graph">Sincronizar grafo</string>
     <string name="settings_sync_started">Sincronización iniciada, mantenga la aplicación abierta</string>
+    <string name="dialog_send_btc_confirm_rate">Tarifa seleccionada</string>
+    <string name="dialog_send_btc_confirm_vsize">vsize candidata</string>
+    <string name="dialog_send_btc_policy_unknown">Política: desconocida</string>
+    <string name="dialog_send_btc_pending_unknown">El estado de difusión es desconocido. Revise el estado de la transacción antes de intentar de nuevo.</string>
+    <string name="dialog_send_btc_pending_unknown_detail">Txid pendiente: %1$s</string>
+    <string name="dialog_send_btc_pending_unknown_clear">Ya revisé el estado, permitir reintento</string>
+    <string name="dialog_send_btc_pending_unknown_clear_notice">Borrar este bloqueo no cancela ninguna transacción. Confirme solo después de revisar el estado de la transacción.</string>
+    <string name="dialog_send_btc_store_warning">No se pudo actualizar de forma segura el estado local de difusión pendiente: %1$s</string>
+    <string name="dialog_send_btc_min_relay_required_total">Tarifa TOTAL mínima informada por el servidor para este candidato rechazado: %1$s sat</string>
+    <string name="dialog_send_btc_review_fee">Revisar comisión</string>
+    <string name="dialog_send_btc_review_changed">Los detalles de la transacción cambiaron. Revise el borrador antes de enviar.</string>
+    <string name="dialog_send_btc_resign_required">La transacción cambió y debe firmarse de nuevo.</string>
 </resources>

@@ -474,4 +474,16 @@
     <string name="settings_sync_chain">Синхронизировать цепь</string>
     <string name="settings_sync_graph">Синхронизировать граф</string>
     <string name="settings_sync_started">Синхронизация начата, не закрывайте приложение</string>
+    <string name="dialog_send_btc_confirm_rate">Выбранная ставка</string>
+    <string name="dialog_send_btc_confirm_vsize">Размер кандидата (vsize)</string>
+    <string name="dialog_send_btc_policy_unknown">Политика: неизвестна</string>
+    <string name="dialog_send_btc_pending_unknown">Статус отправки неизвестен. Проверьте статус транзакции перед повторной попыткой.</string>
+    <string name="dialog_send_btc_pending_unknown_detail">Ожидающий txid: %1$s</string>
+    <string name="dialog_send_btc_pending_unknown_clear">Я проверил статус, разрешить повтор</string>
+    <string name="dialog_send_btc_pending_unknown_clear_notice">Очистка этого блокиратора не отменяет транзакцию. Подтверждайте только после проверки статуса транзакции.</string>
+    <string name="dialog_send_btc_store_warning">Не удалось безопасно обновить локальное состояние ожидаемой отправки: %1$s</string>
+    <string name="dialog_send_btc_min_relay_required_total">Минимальная ОБЩАЯ комиссия от сервера для отклонённого кандидата: %1$s sat</string>
+    <string name="dialog_send_btc_review_fee">Проверить комиссию</string>
+    <string name="dialog_send_btc_review_changed">Детали транзакции изменились. Проверьте черновик перед отправкой.</string>
+    <string name="dialog_send_btc_resign_required">Транзакция изменилась и требует повторной подписи.</string>
 </resources>

@@ -388,4 +388,16 @@
     </array>
     <string name="ln_hc_override">Пропозиція змінити баланс</string>
     <string name="ln_hc_override_warn"><![CDATA[<br>Віддалений хост хоче змінити баланс вашого hosted-каналу з <b>%1$s</b> на <b>%2$s</b>. Це можливо лише з вашим підписом.<br><br><strong>Переконайтеся, що новий баланс правильний, перш ніж продовжувати!</strong> Підписати запропоновану зміну hosted-каналу?]]></string>
+    <string name="dialog_send_btc_confirm_rate">Обрана ставка</string>
+    <string name="dialog_send_btc_confirm_vsize">Розмір кандидата (vsize)</string>
+    <string name="dialog_send_btc_policy_unknown">Політика: невідома</string>
+    <string name="dialog_send_btc_pending_unknown">Статус трансляції невідомий. Перевірте статус транзакції перед повторною спробою.</string>
+    <string name="dialog_send_btc_pending_unknown_detail">Очікуваний txid: %1$s</string>
+    <string name="dialog_send_btc_pending_unknown_clear">Я перевірив статус, дозволити повтор</string>
+    <string name="dialog_send_btc_pending_unknown_clear_notice">Очищення цього блокування не скасовує транзакцію. Підтверджуйте лише після перевірки статусу транзакції.</string>
+    <string name="dialog_send_btc_store_warning">Не вдалося безпечно оновити локальний стан очікуваної трансляції: %1$s</string>
+    <string name="dialog_send_btc_min_relay_required_total">Мінімальна ЗАГАЛЬНА комісія від сервера для відхиленого кандидата: %1$s sat</string>
+    <string name="dialog_send_btc_review_fee">Переглянути комісію</string>
+    <string name="dialog_send_btc_review_changed">Деталі транзакції змінилися. Перегляньте чернетку перед надсиланням.</string>
+    <string name="dialog_send_btc_resign_required">Транзакція змінилася і потребує повторного підпису.</string>
 </resources>

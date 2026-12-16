@@ -3,6 +3,8 @@ package fr.acinq.eclair.blockchain.electrum
 import akka.actor.ActorRef
 import akka.pattern.ask
 import fr.acinq.bitcoin.{ByteVector32, OP_PUSHDATA, OP_RETURN, OutPoint, Satoshi, Script, Transaction, TxIn, TxOut}
+import fr.acinq.eclair.blockchain.BroadcastResult
+import fr.acinq.eclair.blockchain.BroadcastResult.Sent
 import fr.acinq.eclair.blockchain.EclairWallet
 import fr.acinq.eclair.blockchain.EclairWallet._
 import fr.acinq.eclair.blockchain.electrum.ElectrumClient.BroadcastTransaction
@@ -38,17 +40,34 @@ case class ElectrumEclairWallet(walletRef: ActorRef, ewt: ElectrumWalletType, in
   }
 
   override def broadcast(tx: Transaction): Future[Boolean] = {
-    walletRef ? BroadcastTransaction(tx) flatMap {
-      case ElectrumClient.BroadcastTransactionResponse(_, None) => Future(true)
-      case res: ElectrumClient.BroadcastTransactionResponse if res.error.exists(error => ElectrumWatcher.isInChain(error.message)) => Future(true)
+    broadcastDetailed(tx).map(_.isAccepted)
+  }
+
+  override def broadcastDetailed(tx: Transaction): Future[BroadcastResult] = {
+    walletRef ? BroadcastTransaction(tx) map {
+      case ElectrumClient.BroadcastTransactionResponse(_, None) => Sent
+      case res: ElectrumClient.BroadcastTransactionResponse if res.error.exists(error => ElectrumWatcher.isInChain(error.message)) => Sent
 
       case res: ElectrumClient.BroadcastTransactionResponse if res.error.isDefined =>
-        logBag.put(s"chain-broadcast-fail ${tx.txid}", res.error.get.message)
-        Future(false)
+        val outcome = BroadcastResult.fromError(res.error.get)
+        outcome match {
+          case rejected: BroadcastResult.ExplicitRejected => logBag.put(s"chain-broadcast-fail ${tx.txid}", rejected.rawReason)
+          case _ =>
+        }
+        outcome
 
       case ElectrumClient.ServerError(_: ElectrumClient.BroadcastTransaction, error) =>
-        logBag.put(s"chain-broadcast-fail ${tx.txid}", error.message)
-        Future(false)
+        val outcome = BroadcastResult.fromError(error)
+        outcome match {
+          case rejected: BroadcastResult.ExplicitRejected => logBag.put(s"chain-broadcast-fail ${tx.txid}", rejected.rawReason)
+          case _ =>
+        }
+        outcome
+
+      case unexpected =>
+        BroadcastResult.UnknownOutcome(BroadcastResult.UnknownKind.UnexpectedResponse, Some(unexpected.getClass.getSimpleName))
+    } recover {
+      case t: Throwable => BroadcastResult.fromThrowable(t)
     }
   }
 

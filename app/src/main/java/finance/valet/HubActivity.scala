@@ -30,6 +30,7 @@ import com.softwaremill.quicklens._
 import fr.acinq.bitcoin._
 import fr.acinq.eclair._
 import fr.acinq.eclair.blockchain.EclairWallet
+import fr.acinq.eclair.blockchain.BroadcastResult
 import fr.acinq.eclair.blockchain.electrum.ElectrumWallet.{GenerateTxResponse, RBFResponse, WalletReady}
 import fr.acinq.eclair.blockchain.electrum.{ElectrumEclairWallet, ElectrumWallet}
 import fr.acinq.eclair.blockchain.fee.{FeeratePerByte, FeeratePerKw}
@@ -62,6 +63,29 @@ import scala.util.{Success, Try}
 
 
 object HubActivity {
+  case class ReviewFeeAction(openDraftEdit: Boolean,
+                             preserveIntent: Boolean,
+                             shouldSign: Boolean,
+                             shouldBroadcast: Boolean)
+
+  def reviewFeeActionFor(rejected: OnChainSendRecoveryCoordinator.BroadcastRejected): ReviewFeeAction =
+    ReviewFeeAction(
+      openDraftEdit = rejected.isMinRelayFee,
+      preserveIntent = true,
+      shouldSign = false,
+      shouldBroadcast = false
+    )
+
+  def isCurrentReviewGeneration(callbackGeneration: Long, currentGeneration: Long): Boolean =
+    callbackGeneration == currentGeneration
+
+  def isApprovedFinalSend(callbackGeneration: Long,
+                          currentGeneration: Long,
+                          approvedGenerationAndFingerprint: Option[(Long, String)],
+                          tx: Transaction): Boolean =
+    isCurrentReviewGeneration(callbackGeneration, currentGeneration) &&
+      approvedGenerationAndFingerprint.contains(callbackGeneration -> UnsignedIntentFingerprint.of(tx))
+
   var txInfos: Iterable[TxInfo] = Nil
   var paymentInfos: Iterable[PaymentInfo] = Nil
   var lnUrlPayLinks: Iterable[LNUrlPayLink] = Nil
@@ -95,6 +119,26 @@ object HubActivity {
       case desc: PlainTxDescription => desc.addresses.isEmpty
       case _ => false
     })
+
+  def productionSnapshotFor(identity: BroadcastCandidateIdentity,
+                            tx: Transaction,
+                            totalFeeSat: Long,
+                            totalAmountSat: Long,
+                            updatedAtMs: Long): BroadcastCandidateSnapshot = {
+    BroadcastCandidateSnapshot(
+      identity = identity,
+      unsignedTxBytesHash = UnsignedIntentFingerprint.of(tx),
+      signedTxBytesHash = tx.whash.toHex,
+      totalFeeSat = totalFeeSat,
+      totalAmountSat = totalAmountSat,
+      inputIds = tx.txIn.map(in => s"${in.outPoint.hash}:${in.outPoint.index}").toVector,
+      outputRows = tx.txOut.map(out => out.publicKeyScript.toString -> out.amount.toLong).toVector,
+      version = tx.version,
+      lockTime = tx.lockTime,
+      inputSequences = tx.txIn.map(_.sequence).toVector,
+      updatedAtMs = updatedAtMs
+    )
+  }
 }
 
 class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with ExternalDataChecker with ChoiceReceiver with ChannelListener with CanBeRepliedTo { me =>
@@ -118,6 +162,59 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
   lazy val walletCards = new WalletCardsViewHolder
   private[this] val viewBinderHelper = new ViewBinderHelper
   private[this] val CHOICE_RECEIVE_TAG: String = "choiceReceiveTag"
+  private[this] final val PENDING_UNKNOWN_BROADCAST_BACKEND = PendingUnknownBroadcastCodec.BackendKey
+  private[this] final val PENDING_UNKNOWN_BROADCAST_NETWORK = PendingUnknownBroadcastCodec.NetworkKey
+  private[this] final val PENDING_UNKNOWN_BROADCAST_CANDIDATE = PendingUnknownBroadcastCodec.CandidateKey
+  private[this] final val PENDING_UNKNOWN_BROADCAST_TXID = PendingUnknownBroadcastCodec.TxidKey
+  private[this] final val PENDING_UNKNOWN_BROADCAST_DETAIL = PendingUnknownBroadcastCodec.DetailKey
+  private[this] final val PENDING_UNKNOWN_BROADCAST_AT = PendingUnknownBroadcastCodec.RecordedAtKey
+  private[this] final val PENDING_UNKNOWN_BROADCAST_STATE = PendingUnknownBroadcastCodec.StateKey
+  private[this] final val PENDING_UNKNOWN_BROADCAST_ENTRIES = PendingUnknownBroadcastCodec.EntriesKey
+
+  private[this] object PendingUnknownPrefsStore extends PendingUnknownStore {
+    override val coordinationKey: String = "hub-pending-unknown-prefs-store"
+
+    private def fromLegacySingleEntry: Vector[PendingUnknownBroadcast] = {
+      val prefs = WalletApp.app.prefs
+      PendingUnknownBroadcastCodec.decodeLegacy(
+        backend = Option(prefs.getString(PENDING_UNKNOWN_BROADCAST_BACKEND, null)),
+        network = Option(prefs.getString(PENDING_UNKNOWN_BROADCAST_NETWORK, null)),
+        candidate = Option(prefs.getString(PENDING_UNKNOWN_BROADCAST_CANDIDATE, null)),
+        txid = Option(prefs.getString(PENDING_UNKNOWN_BROADCAST_TXID, null)),
+        detail = Option(prefs.getString(PENDING_UNKNOWN_BROADCAST_DETAIL, null)),
+        recordedAtMs = prefs.getLong(PENDING_UNKNOWN_BROADCAST_AT, 0L),
+        stateRaw = Option(prefs.getString(PENDING_UNKNOWN_BROADCAST_STATE, null))
+      )
+    }
+
+    override def loadAll: Either[String, Vector[PendingUnknownBroadcast]] = {
+      val prefs = WalletApp.app.prefs
+      Option(prefs.getString(PENDING_UNKNOWN_BROADCAST_ENTRIES, null)) match {
+        case None => Right(fromLegacySingleEntry)
+        case Some(raw) =>
+          PendingUnknownBroadcastCodec.decodeResult(raw) match {
+            case PendingUnknownBroadcastCodec.Decoded(entries) => Right(entries)
+            case PendingUnknownBroadcastCodec.Malformed(reason) => Left(s"malformed pending unknown state: $reason")
+          }
+      }
+    }
+
+    override def saveAll(entries: Vector[PendingUnknownBroadcast]): Boolean = {
+      val payload = PendingUnknownBroadcastCodec.encode(entries)
+      WalletApp.app.prefs.edit
+        .putString(PENDING_UNKNOWN_BROADCAST_ENTRIES, payload)
+        .remove(PENDING_UNKNOWN_BROADCAST_BACKEND)
+        .remove(PENDING_UNKNOWN_BROADCAST_NETWORK)
+        .remove(PENDING_UNKNOWN_BROADCAST_CANDIDATE)
+        .remove(PENDING_UNKNOWN_BROADCAST_TXID)
+        .remove(PENDING_UNKNOWN_BROADCAST_DETAIL)
+        .remove(PENDING_UNKNOWN_BROADCAST_AT)
+        .remove(PENDING_UNKNOWN_BROADCAST_STATE)
+        .commit
+    }
+  }
+
+  private[this] val recoveryCoordinator = new OnChainSendRecoveryCoordinator(PendingUnknownPrefsStore)
   var openListItems = Set.empty[String]
 
   private def updateLnCaches: Unit = {
@@ -1529,41 +1626,222 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
     }
   }
 
+  private def makeCandidateIdentity(fromWallet: ElectrumEclairWallet, mode: String): BroadcastCandidateIdentity =
+    BroadcastCandidateIdentity(fromWallet.ewt.xPub.publicKey.toString, LNParams.chainHash.toString, mode)
+
+  private def satPerVByteText(rate: FeeratePerKw): String =
+    SatDenomination.fromMsat(FeeratePerByte(rate).feerate).bigDecimal.stripTrailingZeros.toPlainString
+
+  private def makeConfirmPolicyMeta(rate: FeeratePerKw,
+                                    tx: Transaction,
+                                    totalFeeSat: Long): ConfirmPolicyMeta = {
+    val vsize = (tx.weight(Protocol.PROTOCOL_VERSION) + 3) / 4
+    ConfirmPolicyMeta(
+      selectedRateSatVb = satPerVByteText(rate),
+      candidateVSize = vsize,
+      totalFeeSat = totalFeeSat,
+      policyBadgeText = getString(dialog_send_btc_policy_unknown)
+    )
+  }
+
+  private def snapshotFor(identity: BroadcastCandidateIdentity,
+                          tx: Transaction,
+                          totalFeeSat: Long,
+                          totalAmountSat: Long,
+                          updatedAtMs: Long): BroadcastCandidateSnapshot =
+    HubActivity.productionSnapshotFor(identity, tx, totalFeeSat, totalAmountSat, updatedAtMs)
+
+  private def showPendingUnknownGate(identity: BroadcastCandidateIdentity,
+                                     pending: PendingUnknownBroadcast): Unit = {
+    def showClearAcknowledgement: Unit = {
+      val warning = getString(dialog_send_btc_pending_unknown_clear_notice)
+      val confirmBuilder = new AlertDialog.Builder(me).setMessage(warning)
+      mkCheckForm(
+        ok = alert => runAnd(alert.dismiss) {
+          val cleared = recoveryCoordinator.clearPendingUnknown(identity)
+          if (!cleared) onFail(getString(dialog_send_btc_store_warning).format("clear failed"))
+        },
+        no = none,
+        bld = confirmBuilder,
+        okRes = dialog_ok,
+        noRes = dialog_cancel
+      )
+    }
+
+    val detail = getString(dialog_send_btc_pending_unknown_detail).format(pending.txid)
+    val message = s"${getString(dialog_send_btc_pending_unknown)}\n\n$detail"
+    val builder = new AlertDialog.Builder(me).setMessage(message)
+
+    mkCheckFormNeutral(
+      ok = _.dismiss,
+      no = none,
+      neutral = alert => runAnd(alert.dismiss) {
+        showClearAcknowledgement
+      },
+      bld = builder,
+      okRes = dialog_ok,
+      noRes = dialog_cancel,
+      neutralRes = dialog_send_btc_pending_unknown_clear
+    )
+  }
+
+  private def showPlainBackendMessage(message: String): Unit = {
+    val builder = new AlertDialog.Builder(me).setMessage(message)
+    mkCheckForm(ok = _.dismiss, no = none, bld = builder, okRes = dialog_ok, noRes = dialog_cancel)
+  }
+
+  private def renderBroadcastDecision(decision: OnChainSendRecoveryCoordinator.BroadcastDecision,
+                                      sendView: ChainSendView,
+                                      alert: AlertDialog): Boolean = {
+    decision match {
+      case OnChainSendRecoveryCoordinator.BroadcastAccepted => true
+
+      case acceptedWithWarning: OnChainSendRecoveryCoordinator.BroadcastAcceptedWithWarning =>
+        onFail(getString(dialog_send_btc_store_warning).format(acceptedWithWarning.reason))
+        true
+
+      case rejected: OnChainSendRecoveryCoordinator.BroadcastRejected =>
+        val requiredLine =
+          if (rejected.isMinRelayFee && rejected.requiredFeeUnit.contains("sat-total")) {
+            rejected.requiredTotalFeeSat.map { feeSat =>
+              "\n\n" + getString(dialog_send_btc_min_relay_required_total).format(feeSat.toString)
+            }.getOrElse(new String)
+          } else new String
+
+        val message = rejected.rawReason + requiredLine
+        val action = HubActivity.reviewFeeActionFor(rejected)
+        if (action.openDraftEdit) {
+          val builder = new AlertDialog.Builder(me).setMessage(message)
+          mkCheckFormNeutral(
+            ok = _.dismiss,
+            no = none,
+            neutral = review => runAnd(review.dismiss) {
+              sendView.switchToEdit(alert)
+            },
+            bld = builder,
+            okRes = dialog_ok,
+            noRes = dialog_cancel,
+            neutralRes = dialog_send_btc_review_fee
+          )
+        } else showPlainBackendMessage(message)
+
+        false
+
+      case blocked: OnChainSendRecoveryCoordinator.BroadcastUnknownPending =>
+        val detail = getString(dialog_send_btc_pending_unknown_detail).format(blocked.pending.txid)
+        showPlainBackendMessage(s"${getString(dialog_send_btc_pending_unknown)}\n\n$detail")
+        false
+
+      case storeFailure: OnChainSendRecoveryCoordinator.BroadcastStoreFailure =>
+        showPlainBackendMessage(getString(dialog_send_btc_store_warning).format(storeFailure.reason))
+        false
+    }
+  }
+
   def bringSendBitcoinPopup(uri: BitcoinUri, fromWallet: ElectrumEclairWallet): Unit = {
     val sendView = new ChainSendView(fromWallet, getString(dialog_set_label).asSome, dialog_visibility_private)
     val chainPubKeyScript = LNParams.addressToPubKeyScript(uri.address)
+    var reviewGeneration = 0L
+    var approvedFinalSend: Option[(Long, String)] = None
+
+    def invalidateHardwareReviewSession(): Unit = {
+      reviewGeneration = reviewGeneration + 1L
+      approvedFinalSend = None
+      sendView.chainReaderView.onSignedTx = _ => ()
+    }
+
+    def bindFinalSendListener(finalSendButton: View, tx: Transaction): Unit = {
+      val callbackGeneration = reviewGeneration
+      val fingerprint = UnsignedIntentFingerprint.of(tx)
+      approvedFinalSend = Some(callbackGeneration -> fingerprint)
+      finalSendButton.setEnabled(true)
+      finalSendButton setOnClickListener onButtonTap {
+        if (HubActivity.isApprovedFinalSend(callbackGeneration, reviewGeneration, approvedFinalSend, tx)) {
+          finalSendButton.setEnabled(false)
+          process(tx)
+        }
+      }
+    }
+
+    sendView.onReviewInvalidated = () => invalidateHardwareReviewSession()
 
     def attempt(alert: AlertDialog): Unit = {
-      runFutureProcessOnUI(fromWallet.makeTx(chainPubKeyScript, sendView.manager.resultMsat.truncateToSatoshi, Map.empty, feeView.rate), onFail) { response =>
-        // It is fine to use the first map element here: we send to single address so response may will always have a single element (change not included)
-        val finalSendButton = sendView.chainConfirmView.chainButtonsView.chainNextButton
-        val totalSendAmount = response.pubKeyScriptToAmount.values.head.toMilliSatoshi
+      val identity = makeCandidateIdentity(fromWallet, mode = "single-send")
+      recoveryCoordinator.gateNewAttempt(identity) match {
+        case blocked: OnChainSendRecoveryCoordinator.GateBlockedByPendingUnknown =>
+          showPendingUnknownGate(identity, blocked.pending)
 
-        val verifiedSingleDestination = BaseActivity.AddressPresentation
-          .verifiedSingleConfirmDestination(uri.address, LNParams.addressToPubKeyScript, response.pubKeyScriptToAmount)
+        case storeFailure: OnChainSendRecoveryCoordinator.GateBlockedByStoreFailure =>
+          showPlainBackendMessage(getString(dialog_send_btc_store_warning).format(storeFailure.reason))
 
-        verifiedSingleDestination match {
-          case Left(error) =>
-            alert.dismiss
-            onFail(error)
-          case Right(destination) =>
-            val confirmDestinations = Seq(destination)
+        case OnChainSendRecoveryCoordinator.GateAllowed =>
+          val selectedRate = feeView.rate
+          reviewGeneration = reviewGeneration + 1L
+          val thisGeneration = reviewGeneration
 
-            if (fromWallet.isSigning) {
-              finalSendButton setOnClickListener onButtonTap(process apply response.tx)
-              sendView.switchToConfirm(alert, totalSendAmount, response.fee.toMilliSatoshi, confirmDestinations)
-            } else if (fromWallet.hasFingerprint) {
-              sendView.chainReaderView.onSignedTx = signedTx => UITask {
-                if (signedTx.txOut.toSet != response.tx.txOut.toSet) alert.dismiss
-                finalSendButton setOnClickListener onButtonTap(process apply signedTx)
-                sendView.switchToConfirm(alert, totalSendAmount, response.fee.toMilliSatoshi, confirmDestinations)
-              }.run
+          runFutureProcessOnUI(fromWallet.makeTx(chainPubKeyScript, sendView.manager.resultMsat.truncateToSatoshi, Map.empty, selectedRate), onFail) { response =>
+            LiveApprovalController.runIfCurrentGeneration(
+              callbackGeneration = thisGeneration,
+              currentGeneration = reviewGeneration,
+              onStale = () => (),
+              onLive = () => {
+                // It is fine to use the first map element here: we send to single address so response may will always have a single element (change not included)
+                val finalSendButton = sendView.chainConfirmView.chainButtonsView.chainNextButton
+                val totalSendAmount = response.pubKeyScriptToAmount.values.head.toMilliSatoshi
+                val policyMeta = makeConfirmPolicyMeta(selectedRate, response.tx, response.fee.toLong)
+                val previewSnapshot = snapshotFor(identity, response.tx, response.fee.toLong, totalSendAmount.truncateToSatoshi.toLong, System.currentTimeMillis)
 
-              val masterFingerprint = fromWallet.info.core.masterFingerprint.get
-              val psbt = prepareBip84Psbt(response, masterFingerprint)
-              sendView.switchToHardwareOutgoing(alert, psbt)
-            } else alert.dismiss
-        }
+                val verifiedSingleDestination = BaseActivity.AddressPresentation
+                  .verifiedSingleConfirmDestination(uri.address, LNParams.addressToPubKeyScript, response.pubKeyScriptToAmount)
+
+                verifiedSingleDestination match {
+                  case Left(error) =>
+                    alert.dismiss
+                    onFail(error)
+                  case Right(destination) =>
+                    val confirmDestinations = Seq(destination)
+
+                    if (fromWallet.isSigning) {
+                      bindFinalSendListener(finalSendButton, response.tx)
+                      sendView.switchToConfirm(alert, totalSendAmount, response.fee.toMilliSatoshi, confirmDestinations, policyMeta.asSome)
+                    } else if (fromWallet.hasFingerprint) {
+                      sendView.chainReaderView.onSignedTx = signedTx => UITask {
+                        LiveApprovalController.runIfCurrentGeneration(
+                          callbackGeneration = thisGeneration,
+                          currentGeneration = reviewGeneration,
+                          onStale = () => (),
+                          onLive = () => {
+                            if (signedTx.txOut.toSet != response.tx.txOut.toSet) alert.dismiss
+                            val signedSnapshot = snapshotFor(identity, signedTx, response.fee.toLong, totalSendAmount.truncateToSatoshi.toLong, System.currentTimeMillis)
+                            val action = LiveApprovalController.actionFor(recoveryCoordinator, Some(previewSnapshot), signedSnapshot)
+                            LiveApprovalController.apply(
+                              action = action,
+                              onApprove = () => {
+                                bindFinalSendListener(finalSendButton, signedTx)
+                                val signedPolicyMeta = makeConfirmPolicyMeta(selectedRate, signedTx, response.fee.toLong)
+                                sendView.switchToConfirm(alert, totalSendAmount, response.fee.toMilliSatoshi, confirmDestinations, signedPolicyMeta.asSome)
+                              },
+                              onEdit = () => {
+                                sendView.switchToEdit(alert)
+                                onFail(getString(dialog_send_btc_review_changed))
+                              },
+                              onResign = () => {
+                                sendView.switchToEdit(alert)
+                                onFail(getString(dialog_send_btc_resign_required))
+                              }
+                            )
+                          }
+                        )
+                      }.run
+
+                      val masterFingerprint = fromWallet.info.core.masterFingerprint.get
+                      val psbt = prepareBip84Psbt(response, masterFingerprint)
+                      sendView.switchToHardwareOutgoing(alert, psbt)
+                    } else alert.dismiss
+                }
+              }
+            )
+          }
       }
     }
 
@@ -1608,9 +1886,44 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
     lazy val process: Transaction => Unit = signedTx => {
       val transactionLabel = sendView.manager.resultExtraInput orElse uri.label orElse uri.message
       WalletApp.txDescriptions(signedTx.txid) = PlainTxDescription(uri.address :: Nil, transactionLabel)
-      val isSent = Await.result(notifyAndBroadcast(fromWallet, signedTx), atMost = 40.seconds)
-      if (!isSent) onFail(me getString error_btc_broadcast_fail)
-      alert.dismiss
+      val identity = makeCandidateIdentity(fromWallet, mode = "single-send")
+      val callbackGeneration = reviewGeneration
+
+      val reservation = recoveryCoordinator.reserveBroadcastBoundary(identity, signedTx.txid.toString)
+      AsyncBroadcastDispatcher.start(
+        reservation = reservation,
+        sendFuture = notifyAndBroadcastDetailed(fromWallet, signedTx),
+        toDecision = result => recoveryCoordinator.handleBroadcastResult(identity, signedTx.txid.toString, result),
+        onBlocked = {
+          case OnChainSendRecoveryCoordinator.ReservationBlocked(blocked: OnChainSendRecoveryCoordinator.GateBlockedByPendingUnknown) =>
+            UITask {
+              sendView.chainConfirmView.chainButtonsView.chainNextButton.setEnabled(false)
+              showPendingUnknownGate(identity, blocked.pending)
+            }.run
+          case OnChainSendRecoveryCoordinator.ReservationBlocked(storeFailure: OnChainSendRecoveryCoordinator.GateBlockedByStoreFailure) =>
+            UITask {
+              sendView.chainConfirmView.chainButtonsView.chainNextButton.setEnabled(false)
+              showPlainBackendMessage(getString(dialog_send_btc_store_warning).format(storeFailure.reason))
+            }.run
+          case OnChainSendRecoveryCoordinator.ReservationBlocked(_) =>
+            UITask {
+              sendView.chainConfirmView.chainButtonsView.chainNextButton.setEnabled(false)
+              showPlainBackendMessage(getString(dialog_send_btc_pending_unknown))
+            }.run
+          case _ =>
+        },
+        onDecision = decision => UITask {
+          LiveApprovalController.runIfCurrentGeneration(
+            callbackGeneration = callbackGeneration,
+            currentGeneration = reviewGeneration,
+            onStale = () => (),
+            onLive = () => {
+              val accepted = renderBroadcastDecision(decision, sendView, alert)
+              if (accepted && AsyncBroadcastDispatcher.isAccepted(decision)) alert.dismiss
+            }
+          )
+        }.run
+      )
     }
 
     lazy val feeView = new FeeView[GenerateTxResponse](FeeratePerByte(FeeratePerKw.MinimumFeeratePerKw), sendView.chainEditView.host) {
@@ -1631,7 +1944,12 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
 
     // Automatically update a candidate transaction each time user changes amount value
     sendView.manager.inputAmount addTextChangedListener onTextChange(feeView.worker.addWork)
-    alert.setOnDismissListener(sendView.onDismissListener)
+    alert.setOnDismissListener(new DialogInterface.OnDismissListener {
+      override def onDismiss(dialog: DialogInterface): Unit = {
+        invalidateHardwareReviewSession()
+        sendView.onDismissListener.onDismiss(dialog)
+      }
+    })
     feeView.update(feeOpt = None, showIssue = false)
 
     uri.amount foreach { asked =>
@@ -1653,37 +1971,106 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
 
     val scriptToAmount = rawDestinations.map { case address ~ amount => LNParams.addressToPubKeyScript(address) -> amount }.toMap
     val sendView: ChainSendView = new ChainSendView(fromWallet, badge = None, visibilityRes = -1)
+    var reviewGeneration = 0L
+    var approvedFinalSend: Option[(Long, String)] = None
+
+    def invalidateHardwareReviewSession(): Unit = {
+      reviewGeneration = reviewGeneration + 1L
+      approvedFinalSend = None
+      sendView.chainReaderView.onSignedTx = _ => ()
+    }
+
+    def bindFinalSendListener(finalSendButton: View, tx: Transaction): Unit = {
+      val callbackGeneration = reviewGeneration
+      val fingerprint = UnsignedIntentFingerprint.of(tx)
+      approvedFinalSend = Some(callbackGeneration -> fingerprint)
+      finalSendButton.setEnabled(true)
+      finalSendButton setOnClickListener onButtonTap {
+        if (HubActivity.isApprovedFinalSend(callbackGeneration, reviewGeneration, approvedFinalSend, tx)) {
+          finalSendButton.setEnabled(false)
+          process(tx)
+        }
+      }
+    }
+
+    sendView.onReviewInvalidated = () => invalidateHardwareReviewSession()
 
     def attempt(alert: AlertDialog): Unit = {
-      runFutureProcessOnUI(fromWallet.makeBatchTx(scriptToAmount, feeView.rate), onFail) { response =>
-        // It is fine to sum the whole map element here: possible change output will never be present in it
-        val finalSendButton = sendView.chainConfirmView.chainButtonsView.chainNextButton
-        val totalSendAmount = response.pubKeyScriptToAmount.values.sum.toMilliSatoshi
-        val verifiedDestinations = BaseActivity.AddressPresentation
-          .verifiedBatchConfirmDestinations(rawDestinations, LNParams.addressToPubKeyScript, response.pubKeyScriptToAmount)
+      val identity = makeCandidateIdentity(fromWallet, mode = "batch-send")
+      recoveryCoordinator.gateNewAttempt(identity) match {
+        case blocked: OnChainSendRecoveryCoordinator.GateBlockedByPendingUnknown =>
+          showPendingUnknownGate(identity, blocked.pending)
 
-        verifiedDestinations match {
-          case Left(error) =>
-            alert.dismiss
-            onFail(error)
-          case Right(destinations) =>
-            val confirmDestinations = destinations
+        case storeFailure: OnChainSendRecoveryCoordinator.GateBlockedByStoreFailure =>
+          showPlainBackendMessage(getString(dialog_send_btc_store_warning).format(storeFailure.reason))
 
-            if (fromWallet.isSigning) {
-              finalSendButton setOnClickListener onButtonTap(process apply response.tx)
-              sendView.switchToConfirm(alert, totalSendAmount, response.fee.toMilliSatoshi, confirmDestinations)
-            } else if (fromWallet.hasFingerprint) {
-              sendView.chainReaderView.onSignedTx = signedTx => UITask {
-                if (signedTx.txOut.toSet != response.tx.txOut.toSet) alert.dismiss
-                finalSendButton setOnClickListener onButtonTap(process apply signedTx)
-                sendView.switchToConfirm(alert, totalSendAmount, response.fee.toMilliSatoshi, confirmDestinations)
-              }.run
+        case OnChainSendRecoveryCoordinator.GateAllowed =>
+          val selectedRate = feeView.rate
+          reviewGeneration = reviewGeneration + 1L
+          val thisGeneration = reviewGeneration
 
-              val masterFingerprint = fromWallet.info.core.masterFingerprint.get
-              val psbt = prepareBip84Psbt(response, masterFingerprint)
-              sendView.switchToHardwareOutgoing(alert, psbt)
-            } else alert.dismiss
-        }
+          runFutureProcessOnUI(fromWallet.makeBatchTx(scriptToAmount, selectedRate), onFail) { response =>
+            LiveApprovalController.runIfCurrentGeneration(
+              callbackGeneration = thisGeneration,
+              currentGeneration = reviewGeneration,
+              onStale = () => (),
+              onLive = () => {
+                // It is fine to sum the whole map element here: possible change output will never be present in it
+                val finalSendButton = sendView.chainConfirmView.chainButtonsView.chainNextButton
+                val totalSendAmount = response.pubKeyScriptToAmount.values.sum.toMilliSatoshi
+                val policyMeta = makeConfirmPolicyMeta(selectedRate, response.tx, response.fee.toLong)
+                val verifiedDestinations = BaseActivity.AddressPresentation
+                  .verifiedBatchConfirmDestinations(rawDestinations, LNParams.addressToPubKeyScript, response.pubKeyScriptToAmount)
+
+                verifiedDestinations match {
+                  case Left(error) =>
+                    alert.dismiss
+                    onFail(error)
+                  case Right(destinations) =>
+                    val confirmDestinations = destinations
+
+                    if (fromWallet.isSigning) {
+                      bindFinalSendListener(finalSendButton, response.tx)
+                      sendView.switchToConfirm(alert, totalSendAmount, response.fee.toMilliSatoshi, confirmDestinations, policyMeta.asSome)
+                    } else if (fromWallet.hasFingerprint) {
+                      val previewSnapshot = snapshotFor(identity, response.tx, response.fee.toLong, totalSendAmount.truncateToSatoshi.toLong, System.currentTimeMillis)
+                      sendView.chainReaderView.onSignedTx = signedTx => UITask {
+                        LiveApprovalController.runIfCurrentGeneration(
+                          callbackGeneration = thisGeneration,
+                          currentGeneration = reviewGeneration,
+                          onStale = () => (),
+                          onLive = () => {
+                            if (signedTx.txOut.toSet != response.tx.txOut.toSet) alert.dismiss
+                            val signedSnapshot = snapshotFor(identity, signedTx, response.fee.toLong, totalSendAmount.truncateToSatoshi.toLong, System.currentTimeMillis)
+                            val action = LiveApprovalController.actionFor(recoveryCoordinator, Some(previewSnapshot), signedSnapshot)
+                            LiveApprovalController.apply(
+                              action = action,
+                              onApprove = () => {
+                                bindFinalSendListener(finalSendButton, signedTx)
+                                val signedPolicyMeta = makeConfirmPolicyMeta(selectedRate, signedTx, response.fee.toLong)
+                                sendView.switchToConfirm(alert, totalSendAmount, response.fee.toMilliSatoshi, confirmDestinations, signedPolicyMeta.asSome)
+                              },
+                              onEdit = () => {
+                                sendView.switchToEdit(alert)
+                                onFail(getString(dialog_send_btc_review_changed))
+                              },
+                              onResign = () => {
+                                sendView.switchToEdit(alert)
+                                onFail(getString(dialog_send_btc_resign_required))
+                              }
+                            )
+                          }
+                        )
+                      }.run
+
+                      val masterFingerprint = fromWallet.info.core.masterFingerprint.get
+                      val psbt = prepareBip84Psbt(response, masterFingerprint)
+                      sendView.switchToHardwareOutgoing(alert, psbt)
+                    } else alert.dismiss
+                }
+              }
+            )
+          }
       }
     }
 
@@ -1714,9 +2101,44 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
 
     lazy val process: Transaction => Unit = signedTx => {
       WalletApp.txDescriptions(signedTx.txid) = PlainTxDescription(addressToAmount.values.firstItems.toList)
-      val isSent = Await.result(notifyAndBroadcast(fromWallet, signedTx), atMost = 40.seconds)
-      if (!isSent) onFail(me getString error_btc_broadcast_fail)
-      alert.dismiss
+      val identity = makeCandidateIdentity(fromWallet, mode = "batch-send")
+      val callbackGeneration = reviewGeneration
+
+      val reservation = recoveryCoordinator.reserveBroadcastBoundary(identity, signedTx.txid.toString)
+      AsyncBroadcastDispatcher.start(
+        reservation = reservation,
+        sendFuture = notifyAndBroadcastDetailed(fromWallet, signedTx),
+        toDecision = result => recoveryCoordinator.handleBroadcastResult(identity, signedTx.txid.toString, result),
+        onBlocked = {
+          case OnChainSendRecoveryCoordinator.ReservationBlocked(blocked: OnChainSendRecoveryCoordinator.GateBlockedByPendingUnknown) =>
+            UITask {
+              sendView.chainConfirmView.chainButtonsView.chainNextButton.setEnabled(false)
+              showPendingUnknownGate(identity, blocked.pending)
+            }.run
+          case OnChainSendRecoveryCoordinator.ReservationBlocked(storeFailure: OnChainSendRecoveryCoordinator.GateBlockedByStoreFailure) =>
+            UITask {
+              sendView.chainConfirmView.chainButtonsView.chainNextButton.setEnabled(false)
+              showPlainBackendMessage(getString(dialog_send_btc_store_warning).format(storeFailure.reason))
+            }.run
+          case OnChainSendRecoveryCoordinator.ReservationBlocked(_) =>
+            UITask {
+              sendView.chainConfirmView.chainButtonsView.chainNextButton.setEnabled(false)
+              showPlainBackendMessage(getString(dialog_send_btc_pending_unknown))
+            }.run
+          case _ =>
+        },
+        onDecision = decision => UITask {
+          LiveApprovalController.runIfCurrentGeneration(
+            callbackGeneration = callbackGeneration,
+            currentGeneration = reviewGeneration,
+            onStale = () => (),
+            onLive = () => {
+              val accepted = renderBroadcastDecision(decision, sendView, alert)
+              if (accepted && AsyncBroadcastDispatcher.isAccepted(decision)) alert.dismiss
+            }
+          )
+        }.run
+      )
     }
 
     lazy val feeView = new FeeView[GenerateTxResponse](FeeratePerByte(FeeratePerKw.MinimumFeeratePerKw), sendView.chainEditView.host) {
@@ -1743,7 +2165,12 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
 
     // Hide address facility, we display a list of addresses instead
     setVis(isVisible = false, sendView.chainEditView.inputChain)
-    alert.setOnDismissListener(sendView.onDismissListener)
+    alert.setOnDismissListener(new DialogInterface.OnDismissListener {
+      override def onDismiss(dialog: DialogInterface): Unit = {
+        invalidateHardwareReviewSession()
+        sendView.onDismissListener.onDismiss(dialog)
+      }
+    })
     feeView.update(feeOpt = None, showIssue = false)
     feeView.worker addWork "MULTI-SEND-INIT-CALL"
   }
@@ -1910,8 +2337,12 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
     new AlertDialog.Builder(me).setCustomTitle(title).setMessage(msg)
   }
 
-  def notifyAndBroadcast(fromWallet: ElectrumEclairWallet, tx: Transaction): Future[Boolean] = {
+  def notifyAndBroadcastDetailed(fromWallet: ElectrumEclairWallet, tx: Transaction): Future[BroadcastResult] = {
     UITask(WalletApp.app quickToast pctCollected.head).run
-    fromWallet.broadcast(tx)
+    fromWallet.broadcastDetailed(tx)
+  }
+
+  def notifyAndBroadcast(fromWallet: ElectrumEclairWallet, tx: Transaction): Future[Boolean] = {
+    notifyAndBroadcastDetailed(fromWallet, tx).map(_.isAccepted)
   }
 }
