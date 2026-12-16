@@ -1,6 +1,5 @@
 package finance.valet.utils
 
-import java.io.File
 import java.text.SimpleDateFormat
 import java.util.{Date, Locale, TimeZone}
 
@@ -10,11 +9,10 @@ import android.net.Uri
 import android.os.Build
 import android.provider.DocumentsContract
 import androidx.appcompat.app.AppCompatActivity
-import com.google.common.io.Files
 import finance.valet.{BuildConfig, R, WalletApp}
 import immortan.LNParams
 import immortan.crypto.WalletStateExport
-import immortan.sqlite.{DBInterface, DataTable, SQLiteData}
+import immortan.sqlite.{DataTable, SQLiteData}
 import scodec.bits.ByteVector
 import spray.json._
 
@@ -63,42 +61,13 @@ object WalletStateSnapshot {
     isRunning = false
   }
 
-  // One export at a time, so the work directory is ours alone: copies left there by a crashed export are wiped first
+  // One export at a time. DatabaseSnapshot also serializes and cleans its own work dir per copy.
   def collect(context: Context): Map[String, ByteVector] = synchronized {
-    val workDir = new File(context.getCacheDir, "state-export")
-    deleteTree(workDir)
-    require(workDir.mkdirs, s"Could not create $workDir")
-
-    try Map(
-      WalletApp.dbFileNameMisc -> snapshot(context, WalletApp.extDataBag.db, WalletApp.dbFileNameMisc, workDir)(dropSecret),
-      WalletApp.dbFileNameEssential -> snapshot(context, LNParams.cm.chanBag.db, WalletApp.dbFileNameEssential, workDir)(_ => ()),
+    Map(
+      WalletApp.dbFileNameMisc -> DatabaseSnapshot.take(context, WalletApp.extDataBag.db, WalletApp.dbFileNameMisc)(dropSecret),
+      WalletApp.dbFileNameEssential -> DatabaseSnapshot.take(context, LNParams.cm.chanBag.db, WalletApp.dbFileNameEssential)(_ => ()),
       "meta.json" -> ByteVector.view(meta.prettyPrint getBytes "UTF-8")
-    ) finally deleteTree(workDir)
-  }
-
-  // The result is a single self-contained SQLite file, readable by any sqlite3 without its WAL
-  private[valet] def snapshot(context: Context, db: DBInterface, dbFileName: String, workDir: File)(sanitize: SQLiteDatabase => Unit): ByteVector = {
-    val source = context.getDatabasePath(dbFileName)
-    val copy = new File(workDir, dbFileName)
-
-    // Nothing commits, and so nothing checkpoints, while the write lock is held: the database file and its WAL stay in step
-    db txWrap {
-      Files.copy(source, copy)
-      val wal = new File(source.getPath + "-wal")
-      if (wal.exists) Files.copy(wal, new File(copy.getPath + "-wal"))
-    }
-
-    val database = SQLiteDatabase.openDatabase(copy.getPath, null, SQLiteDatabase.OPEN_READWRITE)
-    try {
-      val cursor = database.rawQuery("PRAGMA journal_mode=DELETE", null)
-      try require(cursor.moveToFirst && "delete".equalsIgnoreCase(cursor getString 0), s"WAL of $dbFileName was not folded in")
-      finally cursor.close
-      sanitize(database)
-      // Rebuilds the file from live rows only, so deleted content does not linger in free pages
-      database.execSQL("VACUUM")
-    } finally database.close
-
-    ByteVector.view(Files toByteArray copy)
+    )
   }
 
   private[valet] def dropSecret(database: SQLiteDatabase): Unit =
@@ -124,10 +93,5 @@ object WalletStateSnapshot {
       "device" -> JsString(s"${Build.MANUFACTURER} ${Build.MODEL}"),
       "prefs" -> JsObject(prefs)
     )
-  }
-
-  private def deleteTree(file: File): Unit = {
-    Option(file.listFiles).foreach(_ foreach deleteTree)
-    file.delete
   }
 }
