@@ -139,6 +139,63 @@ object HubActivity {
       updatedAtMs = updatedAtMs
     )
   }
+
+  private def shortTxid(txid: ByteVector32): String = txid.toHex.take(12)
+
+  private def feeRateSatPerVbyte(rate: FeeratePerKw): String = {
+    val satPerVbyte = BigDecimal(rate.toLong) / BigDecimal(250)
+    satPerVbyte.bigDecimal.stripTrailingZeros.toPlainString
+  }
+
+  private def generationCodeLabel(code: Int): String = code match {
+    case ElectrumWallet.GENERATION_FAIL => "generation-fail"
+    case ElectrumWallet.PARENTS_MISSING => "parents-missing"
+    case ElectrumWallet.FOREIGN_INPUTS => "foreign-inputs"
+    case ElectrumWallet.RBF_DISABLED => "rbf-disabled"
+    case other => s"unknown-$other"
+  }
+
+  def rbfGenerationDiagnostic(flow: String,
+                              previousTxid: ByteVector32,
+                              requestedRate: FeeratePerKw,
+                              result: Either[Int, GenerateTxResponse]): String = result match {
+    case Right(generated) =>
+      val candidateTxid = generated.tx.txid
+      s"flow=$flow stage=generated requested_sat_vb=${feeRateSatPerVbyte(requestedRate)} prev=${shortTxid(previousTxid)} candidate=${shortTxid(candidateTxid)} same_txid=${candidateTxid == previousTxid}"
+    case Left(code) =>
+      s"flow=$flow stage=generation-left requested_sat_vb=${feeRateSatPerVbyte(requestedRate)} prev=${shortTxid(previousTxid)} code=${generationCodeLabel(code)}"
+  }
+
+  def rbfStageExceptionDiagnostic(flow: String,
+                                  stage: String,
+                                  previousTxid: ByteVector32,
+                                  requestedRate: FeeratePerKw,
+                                  error: Throwable): String =
+    s"flow=$flow stage=${stage}-exception requested_sat_vb=${feeRateSatPerVbyte(requestedRate)} prev=${shortTxid(previousTxid)} error_class=${error.getClass.getSimpleName}"
+
+  def rbfGenerationExceptionDiagnostic(flow: String,
+                                       previousTxid: ByteVector32,
+                                       requestedRate: FeeratePerKw,
+                                       error: Throwable): String =
+    rbfStageExceptionDiagnostic(flow = flow, stage = "generation", previousTxid = previousTxid, requestedRate = requestedRate, error = error)
+
+  def rbfBroadcastDiagnostic(flow: String,
+                             previousTxid: ByteVector32,
+                             candidateTxid: ByteVector32,
+                             requestedRate: FeeratePerKw,
+                             result: BroadcastResult): String = {
+    val base = s"flow=$flow stage=broadcast requested_sat_vb=${feeRateSatPerVbyte(requestedRate)} prev=${shortTxid(previousTxid)} candidate=${shortTxid(candidateTxid)} same_txid=${candidateTxid == previousTxid}"
+    result match {
+      case BroadcastResult.Sent =>
+        s"$base outcome=accepted"
+      case rejected: BroadcastResult.ExplicitRejected =>
+        val rejectionType = rejected.rejectionType.getOrElse("unknown")
+        val required = rejected.requiredTotalFeeSat.map(_.toString).getOrElse("none")
+        s"$base outcome=rejected rejection_type=$rejectionType required_total_fee_sat=$required"
+      case unknown: BroadcastResult.UnknownOutcome =>
+        s"$base outcome=unknown kind=${unknown.kind} detail_present=${unknown.detail.exists(_.nonEmpty)}"
+    }
+  }
 }
 
 class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with ExternalDataChecker with ChoiceReceiver with ChannelListener with CanBeRepliedTo { me =>
@@ -604,18 +661,46 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
         val rbfBumpOrder = SemanticOrder(info.txid.toHex, -System.currentTimeMillis)
         alert.dismiss
 
-        for {
-          check <- fromWallet.doubleSpent(info.tx) if check.depth < 1 && !check.isDoubleSpent
-          rbfBumpResponse <- fromWallet.makeRBFBump(info.tx, feeView.rate).map(_.result.right.get)
-          bumpDescription = PlainTxDescription(addresses = Nil, None, rbfBumpOrder.asSome, None, None, rbfParams.asSome)
-          // Record this description before sending, otherwise we won't be able to know a memo, label and semantic order
-          _ = WalletApp.txDescriptions(rbfBumpResponse.tx.txid) = bumpDescription
-          isSent <- notifyAndBroadcast(fromWallet, rbfBumpResponse.tx)
-        } if (isSent) {
-          val parentLowestOrder = rbfBumpOrder.copy(order = Long.MaxValue)
-          val parentDesc = info.description.withNewOrderCond(parentLowestOrder.asSome)
-          WalletApp.txDataBag.updDescription(parentDesc, info.txid)
-        } else onFail(me getString error_btc_broadcast_fail)
+        val checked = fromWallet.doubleSpent(info.tx).flatMap { check =>
+          if (check.depth < 1 && !check.isDoubleSpent) Future.successful(check)
+          else Future.failed(new IllegalStateException("rbf-precheck-not-replaceable"))
+        }.recoverWith { case err =>
+          LNParams.logBag.put("rbf-diagnostic", HubActivity.rbfStageExceptionDiagnostic("boost", "precheck", info.txid, feeView.rate, err))
+          Future.failed(err)
+        }
+
+        val generated = checked.flatMap(_ => fromWallet.makeRBFBump(info.tx, feeView.rate)).recoverWith { case err =>
+          LNParams.logBag.put("rbf-diagnostic", HubActivity.rbfGenerationExceptionDiagnostic("boost", info.txid, feeView.rate, err))
+          Future.failed(err)
+        }
+
+        val rbfAttempt = generated.flatMap { rbfBumpRaw =>
+          LNParams.logBag.put("rbf-diagnostic", HubActivity.rbfGenerationDiagnostic("boost", info.txid, feeView.rate, rbfBumpRaw.result))
+          rbfBumpRaw.result match {
+            case Right(rbfBumpResponse) =>
+              val bumpDescription = PlainTxDescription(addresses = Nil, None, rbfBumpOrder.asSome, None, None, rbfParams.asSome)
+              Future.fromTry(Try(WalletApp.txDescriptions(rbfBumpResponse.tx.txid) = bumpDescription)).recoverWith { case err =>
+                LNParams.logBag.put("rbf-diagnostic", HubActivity.rbfStageExceptionDiagnostic("boost", "storage", info.txid, feeView.rate, err))
+                Future.failed(err)
+              }.flatMap(_ => notifyAndBroadcastDetailed(fromWallet, rbfBumpResponse.tx).recoverWith { case err =>
+                LNParams.logBag.put("rbf-diagnostic", HubActivity.rbfStageExceptionDiagnostic("boost", "broadcast", info.txid, feeView.rate, err))
+                Future.failed(err)
+              }.map { outcome =>
+                LNParams.logBag.put("rbf-diagnostic", HubActivity.rbfBroadcastDiagnostic("boost", info.txid, rbfBumpResponse.tx.txid, feeView.rate, outcome))
+                outcome
+              })
+            case Left(_) =>
+              Future.failed(new NoSuchElementException("rbf-generation-left"))
+          }
+        }
+
+        rbfAttempt.foreach { outcome =>
+          if (outcome.isAccepted) {
+            val parentLowestOrder = rbfBumpOrder.copy(order = Long.MaxValue)
+            val parentDesc = info.description.withNewOrderCond(parentLowestOrder.asSome)
+            WalletApp.txDataBag.updDescription(parentDesc, info.txid)
+          } else onFail(me getString error_btc_broadcast_fail)
+        }
       }
 
       lazy val alert = {
@@ -680,18 +765,46 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
         val rbfBumpOrder = SemanticOrder(info.txid.toHex, -System.currentTimeMillis)
         alert.dismiss
 
-        for {
-          check <- fromWallet.doubleSpent(info.tx) if check.depth < 1 && !check.isDoubleSpent
-          rbfReroute <- fromWallet.makeRBFReroute(info.tx, feeView.rate, changePubKeyScript).map(_.result.right.get)
-          bumpDescription = PlainTxDescription(addresses = Nil, None, rbfBumpOrder.asSome, None, None, rbfParams.asSome)
-          // Record this description before sending, otherwise we won't be able to know a memo, label and semantic order
-          _ = WalletApp.txDescriptions(rbfReroute.tx.txid) = bumpDescription
-          isSent <- notifyAndBroadcast(fromWallet, rbfReroute.tx)
-        } if (isSent) {
-          val parentLowestOrder = rbfBumpOrder.copy(order = Long.MaxValue)
-          val parentDesc = info.description.withNewOrderCond(parentLowestOrder.asSome)
-          WalletApp.txDataBag.updDescription(parentDesc, info.txid)
-        } else onFail(me getString error_btc_broadcast_fail)
+        val checked = fromWallet.doubleSpent(info.tx).flatMap { check =>
+          if (check.depth < 1 && !check.isDoubleSpent) Future.successful(check)
+          else Future.failed(new IllegalStateException("rbf-precheck-not-replaceable"))
+        }.recoverWith { case err =>
+          LNParams.logBag.put("rbf-diagnostic", HubActivity.rbfStageExceptionDiagnostic("cancel", "precheck", info.txid, feeView.rate, err))
+          Future.failed(err)
+        }
+
+        val generated = checked.flatMap(_ => fromWallet.makeRBFReroute(info.tx, feeView.rate, changePubKeyScript)).recoverWith { case err =>
+          LNParams.logBag.put("rbf-diagnostic", HubActivity.rbfGenerationExceptionDiagnostic("cancel", info.txid, feeView.rate, err))
+          Future.failed(err)
+        }
+
+        val rbfAttempt = generated.flatMap { rbfRerouteRaw =>
+          LNParams.logBag.put("rbf-diagnostic", HubActivity.rbfGenerationDiagnostic("cancel", info.txid, feeView.rate, rbfRerouteRaw.result))
+          rbfRerouteRaw.result match {
+            case Right(rbfReroute) =>
+              val bumpDescription = PlainTxDescription(addresses = Nil, None, rbfBumpOrder.asSome, None, None, rbfParams.asSome)
+              Future.fromTry(Try(WalletApp.txDescriptions(rbfReroute.tx.txid) = bumpDescription)).recoverWith { case err =>
+                LNParams.logBag.put("rbf-diagnostic", HubActivity.rbfStageExceptionDiagnostic("cancel", "storage", info.txid, feeView.rate, err))
+                Future.failed(err)
+              }.flatMap(_ => notifyAndBroadcastDetailed(fromWallet, rbfReroute.tx).recoverWith { case err =>
+                LNParams.logBag.put("rbf-diagnostic", HubActivity.rbfStageExceptionDiagnostic("cancel", "broadcast", info.txid, feeView.rate, err))
+                Future.failed(err)
+              }.map { outcome =>
+                LNParams.logBag.put("rbf-diagnostic", HubActivity.rbfBroadcastDiagnostic("cancel", info.txid, rbfReroute.tx.txid, feeView.rate, outcome))
+                outcome
+              })
+            case Left(_) =>
+              Future.failed(new NoSuchElementException("rbf-generation-left"))
+          }
+        }
+
+        rbfAttempt.foreach { outcome =>
+          if (outcome.isAccepted) {
+            val parentLowestOrder = rbfBumpOrder.copy(order = Long.MaxValue)
+            val parentDesc = info.description.withNewOrderCond(parentLowestOrder.asSome)
+            WalletApp.txDataBag.updDescription(parentDesc, info.txid)
+          } else onFail(me getString error_btc_broadcast_fail)
+        }
       }
 
       lazy val alert = {
