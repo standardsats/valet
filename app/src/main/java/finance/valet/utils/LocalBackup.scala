@@ -3,7 +3,7 @@ package finance.valet.utils
 import android.os.Environment._
 import fr.acinq.bitcoin.{Block, ByteVector32, Crypto}
 import androidx.appcompat.app.AppCompatActivity
-import com.google.common.io.{ByteStreams, Files}
+import com.google.common.io.ByteStreams
 import android.app.PendingIntent
 import android.content.{ContentValues, Context, Intent}
 import android.net.Uri
@@ -14,6 +14,7 @@ import finance.valet.WalletApp
 import finance.valet.WalletApp.customBackupLocation
 import scodec.bits.ByteVector
 import immortan.crypto.ChannelBackup
+import immortan.sqlite.DBInterface
 import immortan.wire.ExtCodecs
 import scodec.Attempt.{Failure, Successful}
 
@@ -144,10 +145,11 @@ object LocalBackup { me =>
   def encryptBackup(backup: ByteVector, seed: ByteVector): ByteVector = ChannelBackup.encrypt(ChannelBackup(backup, None), seed)
   def decryptBackup(backup: ByteVector, seed: ByteVector): Try[ByteVector] = ChannelBackup.decrypt(backup, seed).map(_.database)
 
-  def encryptAndWritePlainBackup(context: Context, dbFileName: String, chainHash: ByteVector32, seed: ByteVector): Unit = {
-    val dataBaseFile = new File(context.getDatabasePath(dbFileName).getPath)
+  // One backup at a time: overlapping writes of the same files could interleave, or let an older snapshot land last
+  def encryptAndWritePlainBackup(context: Context, db: DBInterface, dbFileName: String, chainHash: ByteVector32, seed: ByteVector): Unit = synchronized {
     val signetId = if (chainHash == Block.SignetGenesisBlock.hash) Some(WalletApp.storedSignetId) else None
-    val cipherBytes = ChannelBackup.encrypt(ChannelBackup(ByteVector.view(Files toByteArray dataBaseFile), signetId), seed)
+    val database = DatabaseSnapshot.take(context, db, dbFileName)(_ => ())
+    val cipherBytes = ChannelBackup.encrypt(ChannelBackup(database, signetId), seed)
     val backupFile = getBackupFileUnsafe(context, chainHash, seed)
     atomicWrite(backupFile, cipherBytes)
     WalletApp.customBackupLocation.foreach(copyFileToDirectory(context, _, backupFile))
@@ -157,6 +159,8 @@ object LocalBackup { me =>
   def copyPlainDataToDbLocation(context: Context, dbFileName: String, plainBytes: ByteVector): Unit = {
     val dataBaseFile = new File(context.getDatabasePath(dbFileName).getPath)
     if (!dataBaseFile.exists) dataBaseFile.getParentFile.mkdirs
+    // SQLite would replay a WAL, or roll back a journal, left there by an earlier database onto the restored one
+    for (sidecar <- List("-wal", "-shm", "-journal")) new File(dataBaseFile.getPath + sidecar).delete
     atomicWrite(dataBaseFile, plainBytes)
   }
 
