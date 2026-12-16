@@ -66,12 +66,16 @@ object WalletApp {
 
   val backupSaveWorker: ThrottledWork[Boolean, Any] = new ThrottledWork[Boolean, Any] {
     private def doAttemptStore: Unit = {
-      LocalBackup.encryptAndWritePlainBackup(app, dbFileNameEssential, LNParams.chainHash, LNParams.secret.seed)
+      LocalBackup.encryptAndWritePlainBackup(app, LNParams.cm.chanBag.db, dbFileNameEssential, LNParams.chainHash, LNParams.secret.seed)
       // Uncommented only in development builds
       // LocalBackup.writeCompressedGraph(app, dbFileNameGraph, LNParams.chainHash)
     }
-    def process(useDelay: Boolean, unitAfterDelay: Any): Unit = if (LocalBackup isAllowed app) try doAttemptStore catch none
-    def work(useDelay: Boolean): Observable[Any] = if (useDelay) Rx.ioQueue.delay(4.seconds) else Observable.just(null)
+    // A backup which silently stops updating is worse than a visible error
+    def process(useDelay: Boolean, unitAfterDelay: Any): Unit = if (LocalBackup isAllowed app) try doAttemptStore catch {
+      case error: Throwable => LNParams.logBag.put("channel-backup", error.toString)
+    }
+    // Never on the calling thread: callers include the UI thread, and a snapshot may wait for a running export
+    def work(useDelay: Boolean): Observable[Any] = if (useDelay) Rx.ioQueue.delay(4.seconds) else Rx.ioQueue
   }
 
   final val FIAT_CODE = "fiatCode"
