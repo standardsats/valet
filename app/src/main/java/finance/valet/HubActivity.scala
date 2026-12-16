@@ -140,6 +140,23 @@ object HubActivity {
     )
   }
 
+  def rbfRouteAfterPrecheck[P, T](checked: Future[P],
+                                  generation: => Future[T],
+                                  onPrecheckError: Throwable => Unit,
+                                  onGenerationError: Throwable => Unit): Future[T] = checked
+    .map(_ => Right(()): Either[Throwable, Unit])
+    .recover { case err => Left(err) }
+    .flatMap {
+      case Left(err) =>
+        onPrecheckError(err)
+        Future.failed(err)
+      case Right(_) =>
+        generation.recoverWith { case err =>
+          onGenerationError(err)
+          Future.failed(err)
+        }
+    }
+
   private def shortTxid(txid: ByteVector32): String = txid.toHex.take(12)
 
   private def feeRateSatPerVbyte(rate: FeeratePerKw): String = {
@@ -664,15 +681,14 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
         val checked = fromWallet.doubleSpent(info.tx).flatMap { check =>
           if (check.depth < 1 && !check.isDoubleSpent) Future.successful(check)
           else Future.failed(new IllegalStateException("rbf-precheck-not-replaceable"))
-        }.recoverWith { case err =>
-          LNParams.logBag.put("rbf-diagnostic", HubActivity.rbfStageExceptionDiagnostic("boost", "precheck", info.txid, feeView.rate, err))
-          Future.failed(err)
         }
 
-        val generated = checked.flatMap(_ => fromWallet.makeRBFBump(info.tx, feeView.rate)).recoverWith { case err =>
-          LNParams.logBag.put("rbf-diagnostic", HubActivity.rbfGenerationExceptionDiagnostic("boost", info.txid, feeView.rate, err))
-          Future.failed(err)
-        }
+        val generated = HubActivity.rbfRouteAfterPrecheck(
+          checked = checked,
+          generation = fromWallet.makeRBFBump(info.tx, feeView.rate),
+          onPrecheckError = err => LNParams.logBag.put("rbf-diagnostic", HubActivity.rbfStageExceptionDiagnostic("boost", "precheck", info.txid, feeView.rate, err)),
+          onGenerationError = err => LNParams.logBag.put("rbf-diagnostic", HubActivity.rbfGenerationExceptionDiagnostic("boost", info.txid, feeView.rate, err))
+        )
 
         val rbfAttempt = generated.flatMap { rbfBumpRaw =>
           LNParams.logBag.put("rbf-diagnostic", HubActivity.rbfGenerationDiagnostic("boost", info.txid, feeView.rate, rbfBumpRaw.result))
@@ -768,15 +784,14 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
         val checked = fromWallet.doubleSpent(info.tx).flatMap { check =>
           if (check.depth < 1 && !check.isDoubleSpent) Future.successful(check)
           else Future.failed(new IllegalStateException("rbf-precheck-not-replaceable"))
-        }.recoverWith { case err =>
-          LNParams.logBag.put("rbf-diagnostic", HubActivity.rbfStageExceptionDiagnostic("cancel", "precheck", info.txid, feeView.rate, err))
-          Future.failed(err)
         }
 
-        val generated = checked.flatMap(_ => fromWallet.makeRBFReroute(info.tx, feeView.rate, changePubKeyScript)).recoverWith { case err =>
-          LNParams.logBag.put("rbf-diagnostic", HubActivity.rbfGenerationExceptionDiagnostic("cancel", info.txid, feeView.rate, err))
-          Future.failed(err)
-        }
+        val generated = HubActivity.rbfRouteAfterPrecheck(
+          checked = checked,
+          generation = fromWallet.makeRBFReroute(info.tx, feeView.rate, changePubKeyScript),
+          onPrecheckError = err => LNParams.logBag.put("rbf-diagnostic", HubActivity.rbfStageExceptionDiagnostic("cancel", "precheck", info.txid, feeView.rate, err)),
+          onGenerationError = err => LNParams.logBag.put("rbf-diagnostic", HubActivity.rbfGenerationExceptionDiagnostic("cancel", info.txid, feeView.rate, err))
+        )
 
         val rbfAttempt = generated.flatMap { rbfRerouteRaw =>
           LNParams.logBag.put("rbf-diagnostic", HubActivity.rbfGenerationDiagnostic("cancel", info.txid, feeView.rate, rbfRerouteRaw.result))
