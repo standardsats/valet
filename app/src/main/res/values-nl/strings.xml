@@ -471,4 +471,16 @@
     <string name="settings_sync_chain">Keten synchroniseren</string>
     <string name="settings_sync_graph">Graaf synchroniseren</string>
     <string name="settings_sync_started">Synchronisatie gestart, houd de app open</string>
+    <string name="dialog_send_btc_confirm_rate">Geselecteerd tarief</string>
+    <string name="dialog_send_btc_confirm_vsize">Kandidaat-vsize</string>
+    <string name="dialog_send_btc_policy_unknown">Beleid: onbekend</string>
+    <string name="dialog_send_btc_pending_unknown">De uitzendstatus is onbekend. Controleer de transactiestatus voordat u opnieuw probeert.</string>
+    <string name="dialog_send_btc_pending_unknown_detail">Wachtende txid: %1$s</string>
+    <string name="dialog_send_btc_pending_unknown_clear">Ik heb de status gecontroleerd, opnieuw proberen toestaan</string>
+    <string name="dialog_send_btc_pending_unknown_clear_notice">Het wissen van deze blokkade annuleert geen transactie. Bevestig pas na controle van de transactiestatus.</string>
+    <string name="dialog_send_btc_store_warning">Lokale status van wachtende uitzending kon niet veilig worden bijgewerkt: %1$s</string>
+    <string name="dialog_send_btc_min_relay_required_total">Door server gemelde minimale TOTALE fee voor deze geweigerde kandidaat: %1$s sat</string>
+    <string name="dialog_send_btc_review_fee">Fee controleren</string>
+    <string name="dialog_send_btc_review_changed">Transactiegegevens zijn gewijzigd. Controleer het concept voor verzenden.</string>
+    <string name="dialog_send_btc_resign_required">Transactie is gewijzigd en moet opnieuw worden ondertekend.</string>
 </resources>

@@ -44,6 +44,8 @@ trait EclairWallet {
 
   def broadcast(tx: Transaction): Future[Boolean]
 
+  def broadcastDetailed(tx: Transaction): Future[BroadcastResult]
+
   def hasFingerprint: Boolean
 
   def isBuiltIn: Boolean

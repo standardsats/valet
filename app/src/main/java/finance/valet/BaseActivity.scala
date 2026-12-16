@@ -821,13 +821,40 @@ trait BaseActivity extends AppCompatActivity { me =>
     }
   }
 
+  case class ConfirmPolicyMeta(selectedRateSatVb: String,
+                               candidateVSize: Int,
+                               totalFeeSat: Long,
+                               policyBadgeText: String)
+
   class ChainConfirmView(val host: View) extends HasHostView {
     val chainButtonsView: ChainButtonsView = new ChainButtonsView(host)
     val confirmFiat = new TwoSidedItem(host.findViewById(R.id.confirmFiat), getString(dialog_send_btc_confirm_fiat), new String)
     val confirmAmount = new TwoSidedItem(host.findViewById(R.id.confirmAmount), getString(dialog_send_btc_confirm_amount), new String)
     val confirmFee = new TwoSidedItem(host.findViewById(R.id.confirmFee), getString(dialog_send_btc_confirm_fee), new String)
+    val confirmRate = new TwoSidedItem(host.findViewById(R.id.confirmRate), getString(dialog_send_btc_confirm_rate), new String)
+    val confirmVSize = new TwoSidedItem(host.findViewById(R.id.confirmVSize), getString(dialog_send_btc_confirm_vsize), new String)
+    val confirmPolicyBadge: TextView = host.findViewById(R.id.confirmPolicyBadge).asInstanceOf[TextView]
     val confirmDestinationCaption: TextView = host.findViewById(R.id.confirmDestinationCaption).asInstanceOf[TextView]
     val confirmDestinationRows: LinearLayout = host.findViewById(R.id.confirmDestinationRows).asInstanceOf[LinearLayout]
+
+    def renderPolicy(metaOpt: Option[ConfirmPolicyMeta]): Unit = {
+      metaOpt match {
+        case Some(meta) =>
+          confirmRate.secondItem.setText(s"${meta.selectedRateSatVb} sat/vB")
+          confirmVSize.secondItem.setText(meta.candidateVSize.toString)
+          confirmPolicyBadge.setText(meta.policyBadgeText)
+          confirmPolicyBadge.setVisibility(View.VISIBLE)
+          confirmRate.parent.setVisibility(View.VISIBLE)
+          confirmVSize.parent.setVisibility(View.VISIBLE)
+        case None =>
+          confirmRate.secondItem.setText(new String)
+          confirmVSize.secondItem.setText(new String)
+          confirmPolicyBadge.setText(new String)
+          confirmPolicyBadge.setVisibility(View.GONE)
+          confirmRate.parent.setVisibility(View.GONE)
+          confirmVSize.parent.setVisibility(View.GONE)
+      }
+    }
 
     def renderDestinations(destinations: Seq[BaseActivity.AddressPresentation.ConfirmDestination]): Unit = {
       confirmDestinationRows.removeAllViews()
@@ -905,6 +932,7 @@ trait BaseActivity extends AppCompatActivity { me =>
 
     lazy private val views = List(chainEditView, chainSlideshowView, circularSpinnerView, chainConfirmView, chainReaderView)
     var onSectionSwitched: HasHostView => Unit = _
+    var onReviewInvalidated: () => Unit = () => ()
     def switchTo(visibleSection: HasHostView): Unit = {
       for (section <- views) setVis(isVisible = section == visibleSection, section.host)
       if (onSectionSwitched != null) onSectionSwitched(visibleSection)
@@ -919,17 +947,23 @@ trait BaseActivity extends AppCompatActivity { me =>
     }
 
     def switchToEdit(alert: AlertDialog): Unit = {
+      onReviewInvalidated()
       switchButtons(alert, on = true)
       switchTo(chainEditView)
       haltProcesses
     }
 
-    def switchToConfirm(alert: AlertDialog, totalAmount: MilliSatoshi, fee: MilliSatoshi, destinations: Seq[BaseActivity.AddressPresentation.ConfirmDestination] = Nil): Unit = {
+    def switchToConfirm(alert: AlertDialog,
+                        totalAmount: MilliSatoshi,
+                        fee: MilliSatoshi,
+                        destinations: Seq[BaseActivity.AddressPresentation.ConfirmDestination] = Nil,
+                        policyMeta: Option[ConfirmPolicyMeta] = None): Unit = {
       chainConfirmView.chainButtonsView.chainCancelButton setOnClickListener onButtonTap(alert.dismiss)
       chainConfirmView.chainButtonsView.chainEditButton setOnClickListener onButtonTap(me switchToEdit alert)
       chainConfirmView.confirmAmount.secondItem setText WalletApp.denom.parsedWithSign(totalAmount, cardIn, cardZero).html
       chainConfirmView.confirmFee.secondItem setText WalletApp.denom.parsedWithSign(fee, cardIn, cardZero).html
       chainConfirmView.confirmFiat.secondItem setText WalletApp.currentMsatInFiatHuman(totalAmount).html
+      chainConfirmView.renderPolicy(policyMeta)
       chainConfirmView.renderDestinations(destinations)
       switchButtons(alert, on = false)
       switchTo(chainConfirmView)

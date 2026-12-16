@@ -510,6 +510,18 @@ case class ElectrumData(ewt: ElectrumWalletType, blockchain: Blockchain,
     }
   }
 
+  private def feeForVirtualSize(weight: Int, feeRatePerKw: FeeratePerKw): Satoshi = {
+    require(weight >= 0, s"weight must be non-negative, got=$weight")
+    val feeratePerKwSat = BigInt(feeRatePerKw.toLong)
+    require(feeratePerKwSat >= 0, s"feerate must be non-negative, got=$feeRatePerKw")
+
+    val vsize = (BigInt(weight) + 3) / 4
+    val feeSat = (vsize * feeratePerKwSat + 249) / 250
+
+    require(feeSat <= Long.MaxValue, s"fee overflow for weight=$weight and feerate=$feeRatePerKw")
+    Satoshi(feeSat.toLong)
+  }
+
   def completeTransaction(tx: Transaction, feeRatePerKw: FeeratePerKw,
                           dustLimit: Satoshi, sequenceFlag: Long, usableInUtxos: Seq[Utxo],
                           mustUseUtxos: Seq[Utxo] = Nil): Try[CompleteTransactionResponse] = Try {
@@ -517,7 +529,7 @@ case class ElectrumData(ewt: ElectrumWalletType, blockchain: Blockchain,
     def computeFee(candidates: Seq[Utxo], change: TxOutOption) = {
       val tx1 = ewt.setUtxosWithDummySig(usableUtxos = candidates, tx, sequenceFlag)
       val weight = change.map(tx1.addOutput).getOrElse(tx1).weight(Protocol.PROTOCOL_VERSION)
-      Transactions.weight2fee(feeRatePerKw, weight)
+      feeForVirtualSize(weight, feeRatePerKw)
     }
 
     val amountToSend = tx.txOut.map(_.amount).sum
@@ -557,7 +569,7 @@ case class ElectrumData(ewt: ElectrumWalletType, blockchain: Blockchain,
     val restTxOut = TxOut(amount = usableInUtxos.map(_.item.value.sat).sum - strictTxOuts.map(_.amount).sum - extraOutUtxos.map(_.amount).sum, restPubKeyScript)
     val tx1 = ewt.setUtxosWithDummySig(usableInUtxos, Transaction(version = 2, Nil, restTxOut :: strictTxOuts.toList ::: extraOutUtxos, lockTime = 0), sequenceFlag)
 
-    val fee = Transactions.weight2fee(weight = tx1.weight(Protocol.PROTOCOL_VERSION), feeratePerKw = feeRatePerKw)
+    val fee = feeForVirtualSize(weight = tx1.weight(Protocol.PROTOCOL_VERSION), feeRatePerKw = feeRatePerKw)
     require(restTxOut.amount - fee > dustLimit, "Resulting tx amount to send is below dust limit")
 
     val restTxOut1 = TxOut(restTxOut.amount - fee, restPubKeyScript)
