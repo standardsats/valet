@@ -29,15 +29,6 @@
             <include layout="@layout/frag_two_sided_item" android:id="@+id/confirmVSize"/>
 
             <TextView
-                android:id="@+id/confirmPolicyBadge"
-                style="@style/ChipTextGrayMargin"
-                android:layout_marginStart="15dp"
-                android:layout_marginEnd="15dp"
-                android:layout_marginTop="4dp"
-                android:background="@drawable/border_yellow"
-                android:visibility="gone"/>
-
-            <TextView
                 android:id="@+id/confirmDestinationCaption"
                 style="@style/BoundedView"
                 android:layout_marginStart="15dp"

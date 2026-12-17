@@ -823,8 +823,7 @@ trait BaseActivity extends AppCompatActivity { me =>
 
   case class ConfirmPolicyMeta(selectedRateSatVb: String,
                                candidateVSize: Int,
-                               totalFeeSat: Long,
-                               policyBadgeText: String)
+                               totalFeeSat: Long)
 
   class ChainConfirmView(val host: View) extends HasHostView {
     val chainButtonsView: ChainButtonsView = new ChainButtonsView(host)
@@ -833,7 +832,6 @@ trait BaseActivity extends AppCompatActivity { me =>
     val confirmFee = new TwoSidedItem(host.findViewById(R.id.confirmFee), getString(dialog_send_btc_confirm_fee), new String)
     val confirmRate = new TwoSidedItem(host.findViewById(R.id.confirmRate), getString(dialog_send_btc_confirm_rate), new String)
     val confirmVSize = new TwoSidedItem(host.findViewById(R.id.confirmVSize), getString(dialog_send_btc_confirm_vsize), new String)
-    val confirmPolicyBadge: TextView = host.findViewById(R.id.confirmPolicyBadge).asInstanceOf[TextView]
     val confirmDestinationCaption: TextView = host.findViewById(R.id.confirmDestinationCaption).asInstanceOf[TextView]
     val confirmDestinationRows: LinearLayout = host.findViewById(R.id.confirmDestinationRows).asInstanceOf[LinearLayout]
 
@@ -842,15 +840,11 @@ trait BaseActivity extends AppCompatActivity { me =>
         case Some(meta) =>
           confirmRate.secondItem.setText(s"${meta.selectedRateSatVb} sat/vB")
           confirmVSize.secondItem.setText(meta.candidateVSize.toString)
-          confirmPolicyBadge.setText(meta.policyBadgeText)
-          confirmPolicyBadge.setVisibility(View.VISIBLE)
           confirmRate.parent.setVisibility(View.VISIBLE)
           confirmVSize.parent.setVisibility(View.VISIBLE)
         case None =>
           confirmRate.secondItem.setText(new String)
           confirmVSize.secondItem.setText(new String)
-          confirmPolicyBadge.setText(new String)
-          confirmPolicyBadge.setVisibility(View.GONE)
           confirmRate.parent.setVisibility(View.GONE)
           confirmVSize.parent.setVisibility(View.GONE)
       }
@@ -881,6 +875,9 @@ trait BaseActivity extends AppCompatActivity { me =>
           addressView.setTextAppearance(host.getContext, R.style.AddressDisplayText)
           addressView.setSingleLine(false)
           addressView.setHorizontallyScrolling(false)
+          addressView.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+          // Stretch the gaps between address groups so wrapped lines span the full block width
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) addressView.setJustificationMode(android.text.Layout.JUSTIFICATION_MODE_INTER_WORD)
           addressView.setText(destination.grouped)
           addressView.setContentDescription(destination.accessibility)
           row.addView(addressView)

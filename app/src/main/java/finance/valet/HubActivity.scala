@@ -114,9 +114,13 @@ object HubActivity {
   def incoming(amount: MilliSatoshi): String = WalletApp.denom.directedWithSign(incoming = amount, outgoing = 0L.msat, cardOut, cardIn, cardZero, isIncoming = true)
   def hasItems: Boolean = txInfos.nonEmpty || paymentInfos.nonEmpty || lnUrlPayLinks.nonEmpty || relayedPreimageInfos.nonEmpty
 
-  def shouldHideTxInfo(info: TxInfo): Boolean =
-    WalletApp.hideZeroOutputs && (info.description match {
-      case desc: PlainTxDescription => desc.addresses.isEmpty
+  def shouldHideTxInfo(info: TxInfo): Boolean = shouldHideTxDescription(info.description, WalletApp.hideZeroOutputs)
+
+  // RBF boost/cancel replacements are stored with no addresses (they are built from an existing tx,
+  // not from a recipient list), so they must not be mistaken for txs with 0 outputs to Valet.
+  def shouldHideTxDescription(description: TxDescription, hideZeroOutputs: Boolean): Boolean =
+    hideZeroOutputs && (description match {
+      case desc: PlainTxDescription => desc.addresses.isEmpty && desc.rbf.isEmpty
       case _ => false
     })
 
@@ -1767,8 +1771,7 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
     ConfirmPolicyMeta(
       selectedRateSatVb = satPerVByteText(rate),
       candidateVSize = vsize,
-      totalFeeSat = totalFeeSat,
-      policyBadgeText = getString(dialog_send_btc_policy_unknown)
+      totalFeeSat = totalFeeSat
     )
   }
 

@@ -479,7 +479,6 @@
     <string name="settings_sync_started">Sincronização iniciada, mantenha a aplicação aberta</string>
     <string name="dialog_send_btc_confirm_rate">Taxa selecionada</string>
     <string name="dialog_send_btc_confirm_vsize">vsize candidato</string>
-    <string name="dialog_send_btc_policy_unknown">Política: desconhecida</string>
     <string name="dialog_send_btc_pending_unknown">O estado da transmissão é desconhecido. Revise o estado da transação antes de tentar novamente.</string>
     <string name="dialog_send_btc_pending_unknown_detail">Txid pendente: %1$s</string>
     <string name="dialog_send_btc_pending_unknown_clear">Revisei o estado, permitir nova tentativa</string>
