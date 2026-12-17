@@ -283,8 +283,7 @@
     <string name="settings_view_revocery_phrase">Просмотреть фразу восстановления BIP39</string>
     <string name="settings_stats">Статистика использования</string>
     <string name="settings_export_state">Экспорт состояния кошелька</string>
-    <string name="settings_export_state_info">Все локальные данные кошелька для отладки, зашифрованные фразой восстановления</string>
-    <string name="settings_export_state_warning">Файл содержит историю транзакций и платежей, состояния каналов с их приватными ключами и настройки приложения. Он зашифрован вашей фразой восстановления. Чтобы помочь вам, никому не нужна ваша фраза, в том числе разработчикам Valet: никогда никому её не сообщайте.</string>
+    <string name="settings_export_state_warning">Зашифрованный файл содержит историю транзакций и платежей, состояния каналов с их приватными ключами и настройки приложения. Для расшифровки используйте вашу фразу восстановления.</string>
     <string name="settings_export_state_done">Состояние кошелька экспортировано</string>
     <string name="settings_export_state_running">Экспорт…</string>
     <string name="settings_export_state_failed">Не удалось экспортировать состояние кошелька: %1$s</string>

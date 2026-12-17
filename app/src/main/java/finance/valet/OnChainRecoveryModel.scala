@@ -141,8 +141,6 @@ class OnChainSendRecoveryCoordinator(store: PendingUnknownStore,
   import PendingBroadcastState._
   import fr.acinq.eclair.blockchain.BroadcastResult
 
-  private[this] var storeFailed: Option[String] = None
-
   private def withStoreLock[A](thunk: => A): A = PendingUnknownStoreLocks.withLock(store)(thunk)
 
   private def sameWalletNetwork(a: BroadcastCandidateIdentity, b: BroadcastCandidateIdentity): Boolean =
@@ -153,36 +151,22 @@ class OnChainSendRecoveryCoordinator(store: PendingUnknownStore,
                                     txid: String): Boolean =
     sameWalletNetwork(entry.identity, identity) && entry.txid == txid
 
-  private def persist(entries: Vector[PendingUnknownBroadcast], failure: String): Either[String, Unit] = {
-    if (store.saveAll(entries)) {
-      storeFailed = None
-      Right(())
-    } else {
-      storeFailed = Some(failure)
-      Left(failure)
-    }
-  }
+  private def persist(entries: Vector[PendingUnknownBroadcast], failure: String): Either[String, Unit] =
+    if (store.saveAll(entries)) Right(()) else Left(failure)
 
-  private def readEntries(failurePrefix: String): Either[String, Vector[PendingUnknownBroadcast]] = {
-    store.loadAll.left.map { reason =>
-      val failure = s"$failurePrefix: $reason"
-      storeFailed = Some(failure)
-      failure
-    }
-  }
+  private def readEntries(failurePrefix: String): Either[String, Vector[PendingUnknownBroadcast]] =
+    store.loadAll.left.map(reason => s"$failurePrefix: $reason")
+
+  // Storage is read on every attempt, so a passing failure clears by itself. A failed save leaves the Reserved entry on disk, which keeps blocking.
 
   def gateNewAttempt(identity: BroadcastCandidateIdentity): GateDecision = {
     withStoreLock {
-      storeFailed match {
-        case Some(reason) => GateBlockedByStoreFailure(reason)
-        case None =>
-          readEntries("failed to load pending unknown state") match {
-            case Left(reason) => GateBlockedByStoreFailure(reason)
-            case Right(entries) =>
-              entries.find(pending => sameWalletNetwork(pending.identity, identity)) match {
-                case Some(pending) => GateBlockedByPendingUnknown(pending)
-                case None => GateAllowed
-              }
+      readEntries("failed to load pending unknown state") match {
+        case Left(reason) => GateBlockedByStoreFailure(reason)
+        case Right(entries) =>
+          entries.find(pending => sameWalletNetwork(pending.identity, identity)) match {
+            case Some(pending) => GateBlockedByPendingUnknown(pending)
+            case None => GateAllowed
           }
       }
     }

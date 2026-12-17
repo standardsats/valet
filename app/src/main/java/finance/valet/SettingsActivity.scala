@@ -264,7 +264,7 @@ class SettingsActivity extends BaseCheckActivity with HasTypicalChainFee with Ch
           nodeaddress.encode(nodeAddress).require.toHex
         }
 
-        // Server changes require no channel records, including channels still closing.
+        // On signet builds, server changes require no channel records, including channels still closing. Other builds allow them.
         def saveIfSignetAllows(address: String): Unit = WalletApp.signetSwitchProblem(WalletApp.customSignet, address) match {
           case Some(problemRes) => onFail(me getString problemRes)
           case None if isSignetSwitch(WalletApp.customSignet, address) => confirmSignetSwitch(WalletApp.customSignet, address)(saveAddress(address).commit)
@@ -448,7 +448,7 @@ class SettingsActivity extends BaseCheckActivity with HasTypicalChainFee with Ch
 
   // An export takes a while on a big wallet, the row shows that it runs
   private def setExportRunning(running: Boolean): Unit = {
-    exportState.settingsInfo.setText(if (running) settings_export_state_running else settings_export_state_info)
+    exportState.settingsInfo.setText(if (running) getString(settings_export_state_running) else "")
     exportState.view.setEnabled(!running)
   }
 
