@@ -108,7 +108,6 @@
     <string name="dialog_send_btc_confirm_fee">Chain fee</string>
     <string name="dialog_send_btc_confirm_rate">Selected rate</string>
     <string name="dialog_send_btc_confirm_vsize">Candidate vsize</string>
-    <string name="dialog_send_btc_policy_unknown">Policy: unknown</string>
     <string name="dialog_send_btc_confirm_destination">Destination</string>
     <string name="dialog_send_btc_confirm_destinations">Destinations</string>
     <string name="dialog_send_btc_pending_unknown">Broadcast status is unknown. Review transaction status before trying again.</string>

@@ -483,7 +483,6 @@
     <string name="settings_sync_started">Синхронизация начата, не закрывайте приложение</string>
     <string name="dialog_send_btc_confirm_rate">Выбранная ставка</string>
     <string name="dialog_send_btc_confirm_vsize">Размер кандидата (vsize)</string>
-    <string name="dialog_send_btc_policy_unknown">Политика: неизвестна</string>
     <string name="dialog_send_btc_pending_unknown">Статус отправки неизвестен. Проверьте статус транзакции перед повторной попыткой.</string>
     <string name="dialog_send_btc_pending_unknown_detail">Ожидающий txid: %1$s</string>
     <string name="dialog_send_btc_pending_unknown_clear">Я проверил статус, разрешить повтор</string>

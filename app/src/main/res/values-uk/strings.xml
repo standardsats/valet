@@ -397,7 +397,6 @@
     <string name="ln_hc_override_warn"><![CDATA[<br>Віддалений хост хоче змінити баланс вашого hosted-каналу з <b>%1$s</b> на <b>%2$s</b>. Це можливо лише з вашим підписом.<br><br><strong>Переконайтеся, що новий баланс правильний, перш ніж продовжувати!</strong> Підписати запропоновану зміну hosted-каналу?]]></string>
     <string name="dialog_send_btc_confirm_rate">Обрана ставка</string>
     <string name="dialog_send_btc_confirm_vsize">Розмір кандидата (vsize)</string>
-    <string name="dialog_send_btc_policy_unknown">Політика: невідома</string>
     <string name="dialog_send_btc_pending_unknown">Статус трансляції невідомий. Перевірте статус транзакції перед повторною спробою.</string>
     <string name="dialog_send_btc_pending_unknown_detail">Очікуваний txid: %1$s</string>
     <string name="dialog_send_btc_pending_unknown_clear">Я перевірив статус, дозволити повтор</string>

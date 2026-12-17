@@ -216,46 +216,50 @@ tasks.withType(Jar).configureEach {
     from { files.sort() }
 }
 
-// Offset of the central directory, i.e. the size of the entry region of a ZIP.
-// No ZIP64 here: an APK that large would not install anyway.
-static long centralDirectoryOffset(File zip) {
-    def raf = new RandomAccessFile(zip, 'r')
-    try {
-        int tailLen = (int) Math.min(zip.length(), 22L + 0xffff)
-        byte[] tail = new byte[tailLen]
-        raf.seek(zip.length() - tailLen)
-        raf.readFully(tail)
-        for (int i = tailLen - 22; i >= 0; i--) {
-            if (tail[i] == 0x50 && tail[i + 1] == 0x4b && tail[i + 2] == 0x05 && tail[i + 3] == 0x06) {
-                return ByteBuffer.wrap(tail, i + 16, 4).order(ByteOrder.LITTLE_ENDIAN).getInt() & 0xffffffffL
+// Static helpers in a class rather than script methods: under the configuration cache a
+// task action can no longer reach methods declared on the build script itself.
+class ApkZip {
+    // Offset of the central directory, i.e. the size of the entry region of a ZIP.
+    // No ZIP64 here: an APK that large would not install anyway.
+    static long centralDirectoryOffset(File zip) {
+        def raf = new RandomAccessFile(zip, 'r')
+        try {
+            int tailLen = (int) Math.min(zip.length(), 22L + 0xffff)
+            byte[] tail = new byte[tailLen]
+            raf.seek(zip.length() - tailLen)
+            raf.readFully(tail)
+            for (int i = tailLen - 22; i >= 0; i--) {
+                if (tail[i] == 0x50 && tail[i + 1] == 0x4b && tail[i + 2] == 0x05 && tail[i + 3] == 0x06) {
+                    return ByteBuffer.wrap(tail, i + 16, 4).order(ByteOrder.LITTLE_ENDIAN).getInt() & 0xffffffffL
+                }
             }
+        } finally {
+            raf.close()
         }
-    } finally {
-        raf.close()
+        throw new GradleException("not a ZIP file: ${zip}")
     }
-    throw new GradleException("not a ZIP file: ${zip}")
-}
 
-/** Offset of the first byte in which a and b differ over `length` bytes, or -1 if none. */
-static long firstDifference(File a, File b, long length) {
-    byte[] bufA = new byte[1 << 16]
-    byte[] bufB = new byte[1 << 16]
-    def inA = new DataInputStream(new BufferedInputStream(new FileInputStream(a)))
-    def inB = new DataInputStream(new BufferedInputStream(new FileInputStream(b)))
-    try {
-        for (long pos = 0; pos < length;) {
-            int n = (int) Math.min((long) bufA.length, length - pos)
-            inA.readFully(bufA, 0, n)
-            inB.readFully(bufB, 0, n)
-            for (int i = 0; i < n; i++) {
-                if (bufA[i] != bufB[i]) return pos + i
+    /** Offset of the first byte in which a and b differ over `length` bytes, or -1 if none. */
+    static long firstDifference(File a, File b, long length) {
+        byte[] bufA = new byte[1 << 16]
+        byte[] bufB = new byte[1 << 16]
+        def inA = new DataInputStream(new BufferedInputStream(new FileInputStream(a)))
+        def inB = new DataInputStream(new BufferedInputStream(new FileInputStream(b)))
+        try {
+            for (long pos = 0; pos < length;) {
+                int n = (int) Math.min((long) bufA.length, length - pos)
+                inA.readFully(bufA, 0, n)
+                inB.readFully(bufB, 0, n)
+                for (int i = 0; i < n; i++) {
+                    if (bufA[i] != bufB[i]) return pos + i
+                }
+                pos += n
             }
-            pos += n
+            return -1L
+        } finally {
+            inA.close()
+            inB.close()
         }
-        return -1L
-    } finally {
-        inA.close()
-        inB.close()
     }
 }
 
@@ -264,18 +268,25 @@ android.applicationVariants.all { variant ->
 
     def variantName = variant.name.capitalize()
     def buildToolsDir = "${android.sdkDirectory}/build-tools/${android.buildToolsVersion}"
-    def apkProvider = { variant.outputs.first().outputFile }
+    // The task actions below must not capture `variant` or the project: the configuration
+    // cache cannot serialize either. Resolve the output name now (it was set by the
+    // applicationVariants hook in the android block) and carry only a lazy file provider.
+    def apkFileName = variant.outputs.first().outputFileName
+    def apkOutput = variant.packageApplicationProvider
+            .flatMap { it.outputDirectory }
+            .map { it.file(apkFileName).asFile }
+    def apkProvider = { apkOutput.get() }
     // apksigner signs in place, so the pre-signing bytes -- which are exactly what
     // F-Droid's builder ends up with, since it has no key and never runs signTask --
     // are kept aside for verifyTask. The suffix deliberately does not end in `.apk`
     // so that release tooling globbing for '*.apk' does not pick it up.
-    def unsignedApkProvider = { file("${apkProvider().absolutePath}.unsigned") }
+    def unsignedApkProvider = { new File("${apkProvider().absolutePath}.unsigned") }
 
-    def normalizeTask = tasks.create("normalize${variantName}ApkTimestamps") {
+    def normalizeTask = tasks.register("normalize${variantName}ApkTimestamps") {
         doLast {
             def sourceDateEpoch = System.getenv('SOURCE_DATE_EPOCH')?.toLong() ?: 0
             def apkFile = apkProvider()
-            def tempFile = file("${apkFile}.tmp")
+            def tempFile = new File("${apkFile}.tmp")
 
             new ZipOutputStream(new FileOutputStream(tempFile)).withCloseable { zos ->
                 new ZipFile(apkFile).withCloseable { zip ->
@@ -304,16 +315,16 @@ android.applicationVariants.all { variant ->
         }
     }
 
-    def zipalignTask = tasks.create("zipalign${variantName}Apk", Exec) {
+    def zipalignTask = tasks.register("zipalign${variantName}Apk", Exec) {
         dependsOn normalizeTask
         doFirst {
             def apkFile = apkProvider()
-            def alignedFile = file("${apkFile}.aligned")
+            def alignedFile = new File("${apkFile}.aligned")
             commandLine "${buildToolsDir}/zipalign", '-f', '-p', '4', apkFile.absolutePath, alignedFile.absolutePath
         }
         doLast {
             def apkFile = apkProvider()
-            def alignedFile = file("${apkFile}.aligned")
+            def alignedFile = new File("${apkFile}.aligned")
             apkFile.delete()
             alignedFile.renameTo(apkFile)
         }
@@ -323,14 +334,14 @@ android.applicationVariants.all { variant ->
     // preserve it and apksigcopier never introduces it, so if zipalign were ever to not take
     // effect the APK would ship unaligned -- which Android 11+ refuses to install, and which
     // no later step would notice. `-c` re-checks the file zipalign just wrote.
-    def alignCheckTask = tasks.create("check${variantName}ApkAlignment", Exec) {
+    def alignCheckTask = tasks.register("check${variantName}ApkAlignment", Exec) {
         dependsOn zipalignTask
         doFirst {
             commandLine "${buildToolsDir}/zipalign", '-c', '-p', '4', apkProvider().absolutePath
         }
     }
 
-    def signTask = tasks.create("sign${variantName}Apk", Exec) {
+    def signTask = tasks.register("sign${variantName}Apk", Exec) {
         dependsOn alignCheckTask
         onlyIf { System.getenv("SIGNING_KEY_ALIAS") != null }
         doFirst {
@@ -361,19 +372,19 @@ android.applicationVariants.all { variant ->
     // every byte before the signature untouched, so assert exactly that: signing may append the
     // v1 signature entries and insert the APK Signing Block, and nothing else. Catching a
     // violation here costs one comparison; catching it in F-Droid's CI costs a re-release.
-    def verifyTask = tasks.create("verify${variantName}Apk") {
+    def verifyTask = tasks.register("verify${variantName}Apk") {
         dependsOn signTask
         onlyIf { System.getenv("SIGNING_KEY_ALIAS") != null }
         doLast {
             def signed = apkProvider()
             def unsigned = unsignedApkProvider()
-            long contentSize = centralDirectoryOffset(unsigned)
+            long contentSize = ApkZip.centralDirectoryOffset(unsigned)
 
             if (signed.length() <= contentSize) {
                 throw new GradleException("${signed.name}: signing shrank the APK -- expected the "
                         + "unsigned entry region (${contentSize} bytes) plus a signature")
             }
-            long diff = firstDifference(unsigned, signed, contentSize)
+            long diff = ApkZip.firstDifference(unsigned, signed, contentSize)
             if (diff >= 0) {
                 throw new GradleException("${signed.name} is not reproducible: signing rewrote the "
                         + "ZIP layout, first differing byte at offset ${diff} of ${contentSize}. "
@@ -384,7 +395,7 @@ android.applicationVariants.all { variant ->
         }
     }
 
-    def pgpSignTask = tasks.create("pgpSign${variantName}Apk", Exec) {
+    def pgpSignTask = tasks.register("pgpSign${variantName}Apk", Exec) {
         dependsOn verifyTask
         onlyIf { System.getenv("SIGNING_KEY_ALIAS") != null &&
                 System.getenv("PGP_SIGNING_KEY_ID") != null }
