@@ -166,8 +166,37 @@ class OnChainSendRecoveryCoordinatorSpec {
     val warning = decision.asInstanceOf[OnChainSendRecoveryCoordinator.BroadcastAcceptedWithWarning]
     assertTrue(warning.reason.contains("failed to persist sent state"))
 
+    // The Reserved entry could not be cleared, so it still blocks the next attempt and can be cleared from its dialog
     val gate = coordinator.gateNewAttempt(identity)
-    assertTrue(gate.isInstanceOf[OnChainSendRecoveryCoordinator.GateBlockedByStoreFailure])
+    assertTrue(gate.isInstanceOf[OnChainSendRecoveryCoordinator.GateBlockedByPendingUnknown])
+    val pending = gate.asInstanceOf[OnChainSendRecoveryCoordinator.GateBlockedByPendingUnknown].pending
+    assertEquals("txid-sent", pending.txid)
+    assertEquals(PendingBroadcastState.Reserved, pending.state)
+  }
+
+  @Test
+  def passingStoreFailuresDoNotBlockLaterAttempts: Unit = {
+    val flakyStore = new PendingUnknownStore {
+      var loadFails = false
+      var saveFails = false
+      private var state: Vector[PendingUnknownBroadcast] = Vector.empty
+      override def loadAll: Either[String, Vector[PendingUnknownBroadcast]] = if (loadFails) Left("io error") else Right(state)
+      override def saveAll(entries: Vector[PendingUnknownBroadcast]): Boolean = !saveFails && { state = entries; true }
+    }
+
+    val coordinator = new OnChainSendRecoveryCoordinator(flakyStore)
+
+    flakyStore.saveFails = true
+    val reserve = coordinator.reserveBroadcastBoundary(identity, txid = "txid-flaky")
+    assertTrue(reserve.isInstanceOf[OnChainSendRecoveryCoordinator.ReservationBlocked])
+    flakyStore.saveFails = false
+    assertEquals(OnChainSendRecoveryCoordinator.GateAllowed, coordinator.gateNewAttempt(identity))
+
+    flakyStore.loadFails = true
+    assertTrue(coordinator.gateNewAttempt(identity).isInstanceOf[OnChainSendRecoveryCoordinator.GateBlockedByStoreFailure])
+    flakyStore.loadFails = false
+    assertEquals(OnChainSendRecoveryCoordinator.GateAllowed, coordinator.gateNewAttempt(identity))
+    assertEquals(OnChainSendRecoveryCoordinator.ReservationAccepted, coordinator.reserveBroadcastBoundary(identity, txid = "txid-flaky"))
   }
 
   @Test

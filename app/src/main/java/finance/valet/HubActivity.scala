@@ -52,6 +52,7 @@ import org.apmem.tools.layouts.FlowLayout
 import org.ndeftools.Message
 import org.ndeftools.util.activity.NfcReaderActivity
 import rx.lang.scala.{Observable, Subscription}
+import scodec.bits.ByteVector
 import spray.json._
 
 import java.text.DecimalFormat
@@ -1775,6 +1776,14 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
     )
   }
 
+  // Destination outputs as they are in the generated tx, not as they were requested: a response echoes the requested map.
+  // Change outputs are left out unless a requested destination uses the same script. Repeated scripts are summed, so they never match one requested row.
+  private def previewDestinationOutputs(response: GenerateTxResponse, requestedScripts: Set[ByteVector]): Map[ByteVector, Satoshi] =
+    response.tx.txOut
+      .filter(out => requestedScripts.contains(out.publicKeyScript) || !response.data.publicScriptChangeMap.contains(out.publicKeyScript))
+      .groupBy(_.publicKeyScript)
+      .map { case script ~ outs => script -> outs.map(_.amount).sum }
+
   private def snapshotFor(identity: BroadcastCandidateIdentity,
                           tx: Transaction,
                           totalFeeSat: Long,
@@ -1923,7 +1932,7 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
                 val previewSnapshot = snapshotFor(identity, response.tx, response.fee.toLong, totalSendAmount.truncateToSatoshi.toLong, System.currentTimeMillis)
 
                 val verifiedSingleDestination = BaseActivity.AddressPresentation
-                  .verifiedSingleConfirmDestination(uri.address, LNParams.addressToPubKeyScript, response.pubKeyScriptToAmount)
+                  .verifiedSingleConfirmDestination(uri.address, LNParams.addressToPubKeyScript, previewDestinationOutputs(response, Set(chainPubKeyScript)))
 
                 verifiedSingleDestination match {
                   case Left(error) =>
@@ -2018,8 +2027,6 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
       val transactionLabel = sendView.manager.resultExtraInput orElse uri.label orElse uri.message
       WalletApp.txDescriptions(signedTx.txid) = PlainTxDescription(uri.address :: Nil, transactionLabel)
       val identity = makeCandidateIdentity(fromWallet, mode = "single-send")
-      val callbackGeneration = reviewGeneration
-
       val reservation = recoveryCoordinator.reserveBroadcastBoundary(identity, signedTx.txid.toString)
       AsyncBroadcastDispatcher.start(
         reservation = reservation,
@@ -2043,16 +2050,11 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
             }.run
           case _ =>
         },
+        // The outcome is shown even if the user tapped Edit or Cancel while the broadcast ran:
+        // an accepted payment must close the dialog so the same draft cannot be sent again
         onDecision = decision => UITask {
-          LiveApprovalController.runIfCurrentGeneration(
-            callbackGeneration = callbackGeneration,
-            currentGeneration = reviewGeneration,
-            onStale = () => (),
-            onLive = () => {
-              val accepted = renderBroadcastDecision(decision, sendView, alert)
-              if (accepted && AsyncBroadcastDispatcher.isAccepted(decision)) alert.dismiss
-            }
-          )
+          val accepted = renderBroadcastDecision(decision, sendView, alert)
+          if (accepted && AsyncBroadcastDispatcher.isAccepted(decision)) alert.dismiss
         }.run
       )
     }
@@ -2151,7 +2153,7 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
                 val totalSendAmount = response.pubKeyScriptToAmount.values.sum.toMilliSatoshi
                 val policyMeta = makeConfirmPolicyMeta(selectedRate, response.tx, response.fee.toLong)
                 val verifiedDestinations = BaseActivity.AddressPresentation
-                  .verifiedBatchConfirmDestinations(rawDestinations, LNParams.addressToPubKeyScript, response.pubKeyScriptToAmount)
+                  .verifiedBatchConfirmDestinations(rawDestinations, LNParams.addressToPubKeyScript, previewDestinationOutputs(response, scriptToAmount.keySet))
 
                 verifiedDestinations match {
                   case Left(error) =>
@@ -2233,8 +2235,6 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
     lazy val process: Transaction => Unit = signedTx => {
       WalletApp.txDescriptions(signedTx.txid) = PlainTxDescription(addressToAmount.values.firstItems.toList)
       val identity = makeCandidateIdentity(fromWallet, mode = "batch-send")
-      val callbackGeneration = reviewGeneration
-
       val reservation = recoveryCoordinator.reserveBroadcastBoundary(identity, signedTx.txid.toString)
       AsyncBroadcastDispatcher.start(
         reservation = reservation,
@@ -2258,16 +2258,11 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
             }.run
           case _ =>
         },
+        // The outcome is shown even if the user tapped Edit or Cancel while the broadcast ran:
+        // an accepted payment must close the dialog so the same draft cannot be sent again
         onDecision = decision => UITask {
-          LiveApprovalController.runIfCurrentGeneration(
-            callbackGeneration = callbackGeneration,
-            currentGeneration = reviewGeneration,
-            onStale = () => (),
-            onLive = () => {
-              val accepted = renderBroadcastDecision(decision, sendView, alert)
-              if (accepted && AsyncBroadcastDispatcher.isAccepted(decision)) alert.dismiss
-            }
-          )
+          val accepted = renderBroadcastDecision(decision, sendView, alert)
+          if (accepted && AsyncBroadcastDispatcher.isAccepted(decision)) alert.dismiss
         }.run
       )
     }
