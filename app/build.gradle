@@ -20,42 +20,6 @@ scala {
     scalaVersion = libs.versions.scala.get()
 }
 
-def gitMetadata = {
-    def unknown = [shortCommit: 'unknown', dirty: false, available: false]
-
-    try {
-        def headOut = new ByteArrayOutputStream()
-        def headErr = new ByteArrayOutputStream()
-        def headResult = exec {
-            workingDir rootProject.projectDir
-            commandLine 'git', 'rev-parse', '--short=8', 'HEAD'
-            standardOutput headOut
-            errorOutput headErr
-            ignoreExitValue true
-        }
-
-        if (headResult.exitValue != 0) return unknown
-
-        def statusOut = new ByteArrayOutputStream()
-        def statusErr = new ByteArrayOutputStream()
-        def statusResult = exec {
-            workingDir rootProject.projectDir
-            commandLine 'git', 'status', '--porcelain', '--untracked-files=no'
-            standardOutput statusOut
-            errorOutput statusErr
-            ignoreExitValue true
-        }
-
-        if (statusResult.exitValue != 0) return unknown
-
-        def shortCommit = headOut.toString('UTF-8').trim()
-        def dirty = !statusOut.toString('UTF-8').trim().isEmpty()
-        [shortCommit: shortCommit ?: 'unknown', dirty: dirty, available: !shortCommit.isEmpty()]
-    } catch (Exception ignored) {
-        unknown
-    }
-}()
-
 android {
     namespace 'finance.valet'
     compileSdk {
@@ -71,9 +35,6 @@ android {
         minSdk 21
 
         versionName '5.4.0'
-        buildConfigField 'String', 'GIT_SHORT_COMMIT', "\"${gitMetadata.shortCommit}\""
-        buildConfigField 'boolean', 'GIT_DIRTY', "${gitMetadata.dirty}"
-        buildConfigField 'boolean', 'GIT_AVAILABLE', "${gitMetadata.available}"
         vectorDrawables.generatedDensities = []
     }
 

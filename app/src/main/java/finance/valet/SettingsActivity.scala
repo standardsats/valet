@@ -6,7 +6,7 @@ import android.os.{Build, Bundle}
 import android.view.{View, ViewGroup}
 import android.widget._
 import finance.valet.BaseActivity.StringOps
-import finance.valet.BuildConfig.{GIT_AVAILABLE, GIT_DIRTY, GIT_SHORT_COMMIT, VERSION_CODE, VERSION_NAME}
+import finance.valet.BuildConfig.{VERSION_CODE, VERSION_NAME}
 import finance.valet.Colors._
 import finance.valet.R.string._
 import finance.valet.sheets.{BaseChoiceBottomSheet, PairingData}
@@ -427,14 +427,7 @@ class SettingsActivity extends BaseCheckActivity with HasTypicalChainFee with Ch
   override def PROCEED(state: Bundle): Unit = {
     setContentView(R.layout.activity_settings)
 
-    val settingsVersion = SettingsVersionTitle.format(
-      versionName = VERSION_NAME,
-      versionCode = VERSION_CODE,
-      gitShortCommit = GIT_SHORT_COMMIT,
-      gitDirty = GIT_DIRTY,
-      gitAvailable = GIT_AVAILABLE
-    )
-    val settingsPageitle = new TitleView(settingsVersion)
+    val settingsPageitle = new TitleView(s"v$VERSION_NAME-$VERSION_CODE")
     settingsPageitle.view.setOnClickListener(me onButtonTap finish)
     settingsPageitle.backArrow.setVisibility(View.VISIBLE)
 
@@ -476,21 +469,5 @@ class SettingsActivity extends BaseCheckActivity with HasTypicalChainFee with Ch
     settingsContainer.addView(viewCode.view)
     settingsContainer.addView(viewStat.view)
     settingsContainer.addView(links.view)
-  }
-}
-
-object SettingsVersionTitle {
-  def format(versionName: String,
-             versionCode: Int,
-             gitShortCommit: String,
-             gitDirty: Boolean,
-             gitAvailable: Boolean): String = {
-    val gitLabel = if (gitAvailable) {
-      if (gitDirty) s"$gitShortCommit*" else gitShortCommit
-    } else {
-      "unknown"
-    }
-
-    s"v$versionName-$versionCode ($gitLabel)"
   }
 }
