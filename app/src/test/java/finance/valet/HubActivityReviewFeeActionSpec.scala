@@ -6,9 +6,12 @@ import fr.acinq.eclair.blockchain.BroadcastResult
 import fr.acinq.eclair.blockchain.bitcoind.rpc.Error
 import fr.acinq.eclair.blockchain.electrum.ElectrumWallet
 import fr.acinq.eclair.blockchain.fee.FeeratePerKw
+import immortan.{OpReturnTxDescription, PlainTxDescription, RBFParams, TxDescription}
+import immortan.utils.ImplicitJsonFormats._
 import org.junit.Assert.{assertEquals, assertFalse, assertTrue}
 import org.junit.Test
 import scodec.bits.ByteVector
+import spray.json._
 
 import scala.concurrent.duration._
 import scala.concurrent.{Await, Future}
@@ -196,5 +199,44 @@ class HubActivityReviewFeeActionSpec {
     assertTrue(unknown.contains("outcome=unknown"))
     assertTrue(unknown.contains("kind=Transport"))
     assertFalse(unknown.contains("temporary backend issue"))
+  }
+
+  @Test
+  def hideFilterKeepsRbfRowsVisibleButStillHidesGenuineZeroOutputRows: Unit = {
+    val plainEmptyNoRbf = PlainTxDescription(addresses = Nil)
+    val plainEmptyBoost = PlainTxDescription(addresses = Nil, rbf = Some(RBFParams(tx.txid, TxDescription.RBF_BOOST)))
+    val plainEmptyCancel = PlainTxDescription(addresses = Nil, rbf = Some(RBFParams(tx.txid, TxDescription.RBF_CANCEL)))
+    val plainWithAddress = PlainTxDescription(addresses = List("bc1qexample"))
+
+    assertTrue(HubActivity.shouldHideTxDescription(true, plainEmptyNoRbf))
+    assertFalse(HubActivity.shouldHideTxDescription(true, plainEmptyBoost))
+    assertFalse(HubActivity.shouldHideTxDescription(true, plainEmptyCancel))
+    assertFalse(HubActivity.shouldHideTxDescription(true, plainWithAddress))
+  }
+
+  @Test
+  def hideFilterOffShowsAllAndNonPlainDescriptionsRemainUnchanged: Unit = {
+    val plainEmptyNoRbf = PlainTxDescription(addresses = Nil)
+    val nonPlain = OpReturnTxDescription(preimages = Nil)
+
+    assertFalse(HubActivity.shouldHideTxDescription(false, plainEmptyNoRbf))
+    assertFalse(HubActivity.shouldHideTxDescription(false, nonPlain))
+    assertFalse(HubActivity.shouldHideTxDescription(true, nonPlain))
+  }
+
+  @Test
+  def persistedRbfJsonRoundtripKeepsBoostAndCancelVisibleUnderFilter: Unit = {
+    val boostOriginal: TxDescription = PlainTxDescription(addresses = Nil, rbf = Some(RBFParams(tx.txid, TxDescription.RBF_BOOST)))
+    val cancelOriginal: TxDescription = PlainTxDescription(addresses = Nil, rbf = Some(RBFParams(tx.txid, TxDescription.RBF_CANCEL)))
+
+    val boostRoundtrip = boostOriginal.toJson.convertTo[TxDescription].asInstanceOf[PlainTxDescription]
+    val cancelRoundtrip = cancelOriginal.toJson.convertTo[TxDescription].asInstanceOf[PlainTxDescription]
+
+    assertEquals(Some(TxDescription.RBF_BOOST), boostRoundtrip.rbf.map(_.mode))
+    assertEquals(Some(TxDescription.RBF_CANCEL), cancelRoundtrip.rbf.map(_.mode))
+    assertTrue(boostRoundtrip.addresses.isEmpty)
+    assertTrue(cancelRoundtrip.addresses.isEmpty)
+    assertFalse(HubActivity.shouldHideTxDescription(true, boostRoundtrip))
+    assertFalse(HubActivity.shouldHideTxDescription(true, cancelRoundtrip))
   }
 }

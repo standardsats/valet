@@ -114,11 +114,14 @@ object HubActivity {
   def incoming(amount: MilliSatoshi): String = WalletApp.denom.directedWithSign(incoming = amount, outgoing = 0L.msat, cardOut, cardIn, cardZero, isIncoming = true)
   def hasItems: Boolean = txInfos.nonEmpty || paymentInfos.nonEmpty || lnUrlPayLinks.nonEmpty || relayedPreimageInfos.nonEmpty
 
-  def shouldHideTxInfo(info: TxInfo): Boolean =
-    WalletApp.hideZeroOutputs && (info.description match {
-      case desc: PlainTxDescription => desc.addresses.isEmpty
+  def shouldHideTxDescription(hideZeroOutputsEnabled: Boolean, description: TxDescription): Boolean =
+    hideZeroOutputsEnabled && (description match {
+      case desc: PlainTxDescription => desc.addresses.isEmpty && desc.rbf.isEmpty
       case _ => false
     })
+
+  def shouldHideTxInfo(info: TxInfo): Boolean =
+    shouldHideTxDescription(WalletApp.hideZeroOutputs, info.description)
 
   def productionSnapshotFor(identity: BroadcastCandidateIdentity,
                             tx: Transaction,
