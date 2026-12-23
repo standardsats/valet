@@ -1,0 +1,5 @@
+* Full destination address shown before sending, and on receive and channel close screens
+* On-chain sends: if a server rejects the fee, see the minimum it wants and review the fee; a send with unknown broadcast status is held until you check it, so it is not sent twice
+* Export the whole wallet state, encrypted, from Settings
+* Signing refuses a key that does not match the wallet's derivation path
+* Changing the Electrum server with open channels works again
