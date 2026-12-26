@@ -41,7 +41,14 @@ if [ -n "$(git status --porcelain)" ]; then
     echo "warning: working tree is dirty -- F-Droid builds the commit, not your tree" >&2
 fi
 
-./gradlew assembleRelease
+# Always compile from scratch. An incremental ScalaCompile only recompiles some sources, and
+# scalac numbers generated symbols (quicklens' fresh$macro$N, closure captures) per run, so
+# stale output in app/build yields a different classes3.dex than F-Droid's clean checkout
+# (117 failure). verify<Variant>Apk cannot see this: it compares against the same build.
+# Separate invocation, so that nothing can be scheduled before the deletion.
+# NOTE: this deletes app/build, including any APKs from earlier builds.
+./gradlew clean
+./gradlew --no-build-cache assembleRelease
 
 # verify<Variant>Apk already ran as part of the build and asserted that signing changed
 # nothing but the signature. Print both digests: the unsigned one is what F-Droid's

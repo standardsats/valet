@@ -49,7 +49,10 @@
           pkgs.jdk11
           pkgs.aapt        # aapt/aapt2 (standalone, free build from AOSP)
           pkgs.apksigner   # sign / verify APKs
-          pkgs.apksigcopier
+          # Pinned to Python 3.12: newer zipfile versions clear the UTF-8 flag that apksigner
+          # sets on ZIP entries, so `apksigcopier compare` reports a CHUNKED_SHA256 digest
+          # mismatch on APKs that are fine. release.yml pins 3.12 for the same reason.
+          (pkgs.python312Packages.toPythonApplication pkgs.python312Packages.apksigcopier)
           dexdump          # from Android build-tools ${buildToolsVersion}
           pkgs.bat
           pkgs.dos2unix
