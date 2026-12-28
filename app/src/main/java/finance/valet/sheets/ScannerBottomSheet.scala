@@ -3,12 +3,13 @@ package finance.valet.sheets
 import java.nio.charset.StandardCharsets
 import java.nio.{ByteBuffer, ByteOrder}
 import android.os.Bundle
-import android.view.{LayoutInflater, View, ViewGroup}
+import android.view.{LayoutInflater, View, ViewGroup, WindowManager}
 import android.widget.{ImageButton, TextView}
 import androidx.appcompat.view.ContextThemeWrapper
 import finance.valet.{BaseActivity, WalletApp}
 import finance.valet.BaseActivity
 import finance.valet.R
+import finance.valet.utils.SeedQr
 import com.google.android.material.bottomsheet.BottomSheetDialogFragment
 import com.google.zxing.{BarcodeFormat, DecodeHintType}
 import com.journeyapps.barcodescanner.{BarcodeCallback, BarcodeResult, BarcodeView, CameraPreview, DefaultDecoderFactory}
@@ -188,6 +189,40 @@ class OnceBottomSheet(host: BaseActivity, instructionOpt: Option[String], onScan
       cancelNoQrHint
       lastAttempt = now
       host.runInFutureProcessOnUI(InputParser.recordValue(text), failedScan)(successfulScan)
+    }
+  }
+}
+
+// Seed must not get into InputParser, which keeps the last scanned value, so this one does its own decoding
+class SeedQrBottomSheet(host: BaseActivity, wordList: Seq[String], onPhrase: List[String] => Unit) extends ScannerBottomSheet(host) {
+  override def onViewCreated(view: View, savedState: Bundle): Unit = {
+    super.onViewCreated(view, savedState)
+    // Camera preview shows the whole seed
+    getDialog.getWindow.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+    host.setVis(isVisible = true, instruction)
+    instruction.setText(R.string.scan_seedqr_tip)
+  }
+
+  override def barcodeResult(scanningResult: BarcodeResult): Unit = {
+    cancelNoQrHint
+
+    SeedQr.decode(scanningResult.getResult, wordList) match {
+      case Left(SeedQr.UnsupportedLength) => failedScan(R.string.error_seedqr_length)
+      case Left(SeedQr.Invalid) => failedScan(R.string.error_seedqr_invalid)
+
+      case Right(words) =>
+        // No more results are delivered after this, so a phrase is provided at most once
+        barcodeReader.stopDecoding
+        dismiss
+        onPhrase(words)
+    }
+  }
+
+  private def failedScan(errorRes: Int): Unit = {
+    val now = System.currentTimeMillis
+    if (now - lastAttempt > 2000) {
+      WalletApp.app.quickToast(errorRes)
+      lastAttempt = now
     }
   }
 }

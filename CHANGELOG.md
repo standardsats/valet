@@ -4,6 +4,20 @@ All notable changes to Valet are documented in this file. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **SeedQR import**: *Scan SeedQR* in the recovery phrase dialog fills in a
+  12-word phrase from a standard or compact SeedQR, for both restore
+  options. The words are shown for review before the wallet is restored
+  (#70).
+
+### Security
+
+- Screenshots and recent-apps previews are blocked while a recovery phrase
+  is being typed or scanned.
+
 ## [5.4.0] — Unreleased (versionCode 117 mainnet, 116 testnets)
 
 ### Added

@@ -4,7 +4,7 @@ import android.app.{Activity, PendingIntent}
 import android.content.{DialogInterface, Intent}
 import android.net.Uri
 import android.os.Bundle
-import android.view.View
+import android.view.{View, WindowManager}
 import android.widget.{ArrayAdapter, LinearLayout}
 import androidx.appcompat.app.AlertDialog
 import androidx.transition.TransitionManager
@@ -22,6 +22,7 @@ import immortan.wire.ExtCodecs
 import immortan.{LNParams, LightningNodeKeys, WalletSecret}
 import scodec.bits.{BitVector, ByteVector}
 
+import scala.collection.JavaConverters._
 import scala.util.{Failure, Success, Try}
 
 
@@ -282,8 +283,12 @@ class SetupActivity extends BaseActivity { me =>
         onFail(msg format WalletApp.app.userFacingError(exception))
     }
 
+    // Scanned words are only filled in: a compact SeedQR has no checksum, so user has to look at them before tapping OK
+    def scanSeedQr: Unit = callScanner(new sheets.SeedQrBottomSheet(me, englishWordList, words => recoveryPhrase.setText(words.asJava)))
+
     val builder = titleBodyAsViewBuilder(getString(title).asDefView, mnemonicWrap)
-    val alert = mkCheckForm(proceed, none, builder, R.string.dialog_ok, R.string.dialog_cancel)
+    val alert = mkCheckFormNeutral(proceed, none, _ => scanSeedQr, builder, R.string.dialog_ok, R.string.dialog_cancel, R.string.action_scan_seedqr)
+    alert.getWindow.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
     updatePopupButton(getPositiveButton(alert), isEnabled = false)
 
     recoveryPhrase addTextChangedListener onTextChange { _ =>

@@ -44,6 +44,8 @@
 
     <string name="action_recovery_phrase_title">Фраза для відновлення</string>
     <string name="action_recovery_phrase_hint">Введіть ключові слова</string>
+    <string name="action_scan_seedqr">Сканувати SeedQR</string>
+    <string name="scan_seedqr_tip">Відскануйте SeedQR або CompactSeedQR із 12 слів</string>
     <string name="title_chans">Канали Lightning</string>
     <string name="dialog_send">Надіслати</string>
     <string name="dialog_receive">Отримати</string>
@@ -122,6 +124,8 @@
     <string name="error_scan_no_qr">Не знайдено читабельного QR-коду. Наблизьте камеру, покращте освітлення або ввімкніть ліхтарик.</string>
     <string name="error_camera_unavailable">Не вдалося запустити камеру. Перевірте дозвіл на доступ до камери та повторіть спробу.</string>
     <string name="error_camera_permission">Для сканування потрібен дозвіл на доступ до камери. Увімкніть його в налаштуваннях застосунку та повторіть спробу.</string>
+    <string name="error_seedqr_invalid">Недійсний SeedQR</string>
+    <string name="error_seedqr_length">Підтримуються лише SeedQR із 12 слів</string>
     <string name="error_ln_no_chans">Неможливо надсилати чи отримувати платежі Lightning, оскільки немає відкритих каналів.</string>
     <string name="error_ln_waiting">Неможливо надсилати чи отримувати платежі Lightning, оскільки жоден канал ще не відкрився.</string>
     <string name="error_ln_receive_no_update">Неможливо запитувати платежі Lightning, оскільки параметри отримання ще недоступні.</string>
