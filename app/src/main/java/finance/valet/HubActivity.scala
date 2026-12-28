@@ -2454,17 +2454,19 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
 
     val builder = new AlertDialog.Builder(me).setView(content.asDefView)
     mkCheckForm(alert => {
-      val allCorrect = fields.forall { case (idx, _, input) =>
+      val (correct, wrong) = fields.partition { case (idx, _, input) =>
         input.getText.toString.trim.equalsIgnoreCase(words(idx))
       }
 
-      if (allCorrect) {
+      // Clear the ones which have been fixed since the last attempt
+      for ((_, extraInputLayout, _) <- correct) extraInputLayout.setError(null)
+      for ((_, extraInputLayout, _) <- wrong) extraInputLayout.setError(me getString seed_confirm_wrong)
+
+      if (wrong.isEmpty) {
         WalletApp.app.prefs.edit.putBoolean(WalletApp.SEED_BACKUP_CONFIRMED, true).commit
         setVis(isVisible = false, walletCards.recoveryPhrase)
         alert.dismiss
         snack(walletCards.recoveryPhrase, me getString seed_confirm_success, dialog_ok, _.dismiss)
-      } else fields.foreach { case (_, extraInputLayout, input) =>
-        extraInputLayout.setError(if (input.getText.toString.trim.isEmpty) null else me getString seed_confirm_wrong)
       }
     }, none, builder, dialog_ok, dialog_cancel)
   }

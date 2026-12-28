@@ -289,6 +289,11 @@
     <string name="settings_export_state_failed">Não foi possível exportar o estado da carteira: %1$s</string>
     <string name="error_no_document_picker">Não há nenhum aplicativo para escolher um arquivo neste dispositivo</string>
 
+    <string name="seed_confirm_title">Confirme seu backup</string>
+    <string name="seed_confirm_word_hint">Palavra nº %1$d</string>
+    <string name="seed_confirm_wrong">Palavra incorreta</string>
+    <string name="seed_confirm_success">Backup confirmado</string>
+
     <string name="settings_backup_location">Onde armazenar o backup local</string>
     <string name="settings_backup_location_too_old">Versão do Android muito antiga para selecionar diretório</string>
     <string name="settings_choose_directory">Escolha o diretório</string>

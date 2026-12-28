@@ -278,6 +278,11 @@
     <string name="settings_export_state_failed">Kon de portemonneestatus niet exporteren: %1$s</string>
     <string name="error_no_document_picker">Er is geen app om een bestand te kiezen op dit apparaat</string>
 
+    <string name="seed_confirm_title">Bevestig je back-up</string>
+    <string name="seed_confirm_word_hint">Woord %1$d</string>
+    <string name="seed_confirm_wrong">Onjuist woord</string>
+    <string name="seed_confirm_success">Back-up bevestigd</string>
+
     <string name="settings_backup_location">Waar de lokale back-up op te slaan</string>
     <string name="settings_backup_location_too_old">Android-versie is te oud om de map te selecteren</string>
     <string name="settings_choose_directory">Kies map</string>
