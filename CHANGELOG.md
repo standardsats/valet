@@ -13,6 +13,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   options. The words are shown for review before the wallet is restored
   (#70).
 
+### Fixed
+
+- Choosing a backup directory or a backup file no longer closes the app when
+  the system file picker can't be opened; a message is shown instead (#78).
+
 ### Security
 
 - Screenshots and recent-apps previews are blocked while a recovery phrase

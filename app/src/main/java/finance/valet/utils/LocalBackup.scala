@@ -5,7 +5,7 @@ import fr.acinq.bitcoin.{Block, ByteVector32, Crypto}
 import androidx.appcompat.app.AppCompatActivity
 import com.google.common.io.ByteStreams
 import android.app.PendingIntent
-import android.content.{ContentValues, Context, Intent}
+import android.content.{ActivityNotFoundException, ContentValues, Context, Intent}
 import android.net.Uri
 import android.os.Build
 import android.provider.{DocumentsContract, MediaStore}
@@ -20,6 +20,7 @@ import scodec.Attempt.{Failure, Successful}
 
 import scala.collection.JavaConverters._
 import scala.util.Try
+import scala.util.control.NonFatal
 import java.io.{File, FileInputStream}
 object LocalBackup { me =>
   final val BACKUP_NAME = "encrypted.channels"
@@ -48,8 +49,16 @@ object LocalBackup { me =>
     intent.addCategory(Intent.CATEGORY_DEFAULT)
     intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
     intent.addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
-    activity.startActivityForResult(Intent.createChooser(intent, activity getString finance.valet.R.string.settings_choose_directory), requestCode)
+    openPicker(activity, intent, requestCode)
   }
+
+  // SAF intents go to the system picker directly, a chooser around them may lose the picked uri.
+  // An exception thrown from a click listener kills the app, so a picker which can not be opened is reported instead.
+  def openPicker(activity: AppCompatActivity, intent: Intent, requestCode: Int): Unit =
+    try activity.startActivityForResult(intent, requestCode) catch {
+      case _: ActivityNotFoundException => WalletApp.app.quickToast(finance.valet.R.string.error_no_document_picker)
+      case NonFatal(error) => WalletApp.app.quickToast(error)
+    }
 
   def saveChosenDirectory(context: Context, uri: Uri): Unit = {
     val resolver = context.getContentResolver

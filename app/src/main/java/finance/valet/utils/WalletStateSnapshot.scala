@@ -3,13 +3,13 @@ package finance.valet.utils
 import java.text.SimpleDateFormat
 import java.util.{Date, Locale, TimeZone}
 
-import android.content.{ActivityNotFoundException, Context, Intent}
+import android.content.{Context, Intent}
 import android.database.sqlite.SQLiteDatabase
 import android.net.Uri
 import android.os.Build
 import android.provider.DocumentsContract
 import androidx.appcompat.app.AppCompatActivity
-import finance.valet.{BuildConfig, R, WalletApp}
+import finance.valet.{BuildConfig, WalletApp}
 import immortan.LNParams
 import immortan.crypto.WalletStateExport
 import immortan.sqlite.{DataTable, SQLiteData}
@@ -32,10 +32,7 @@ object WalletStateSnapshot {
   def askTarget(activity: AppCompatActivity, requestCode: Int): Unit = {
     val intent = new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
     intent.setType("application/octet-stream").putExtra(Intent.EXTRA_TITLE, fileName)
-    // SAF intents go to the system picker directly, a chooser around them may lose the picked uri
-    try activity.startActivityForResult(intent, requestCode) catch {
-      case _: ActivityNotFoundException => WalletApp.app.quickToast(R.string.error_no_document_picker)
-    }
+    LocalBackup.openPicker(activity, intent, requestCode)
   }
 
   // Outlives the settings screen, which may be recreated while an export runs
