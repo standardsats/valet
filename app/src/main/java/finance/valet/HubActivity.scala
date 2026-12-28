@@ -1532,6 +1532,7 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
 
     snack(contentWindow, getString(dialog_lnurl_processing).format(lnUrl.warnUri).html, dialog_cancel) foreach { snack =>
       def onErrorFromVendor(error: Throwable): Unit = error.getMessage match {
+        case _ if error.getCause.isInstanceOf[java.io.InterruptedIOException] => // Cancelled by user
         case msg if msg != null && msg.startsWith("Lightning address is invalid") => onFail(msg)
         case _ => onFail(s"Error from vendor:<br><br><tt>${WalletApp.app.userFacingError(error)}</tt>")
       }

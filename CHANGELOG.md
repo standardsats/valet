@@ -4,6 +4,13 @@ All notable changes to Valet are documented in this file. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- A failed DNS lookup is repeated before an LNURL request is given up on. The
+  request itself is never sent again (#51).
+
 ## [5.4.0] — Unreleased (versionCode 117 mainnet, 116 testnets)
 
 ### Added
