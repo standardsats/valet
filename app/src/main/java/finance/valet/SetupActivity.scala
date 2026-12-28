@@ -134,6 +134,12 @@ class SetupActivity extends BaseActivity { me =>
     proceedWithMnemonics = none
   }
 
+  // User has just provided a phrase, so there is no need to check if it was written down
+  private def restoreWithMnemonics(mnemonics: List[String]): Unit = {
+    WalletApp.app.prefs.edit.putBoolean(WalletApp.SEED_BACKUP_CONFIRMED, true).commit
+    proceedWithMnemonics(mnemonics)
+  }
+
   override def onActivityResult(requestCode: Int, resultCode: Int, resultData: Intent): Unit =
     if (requestCode == FILE_REQUEST_CODE && resultCode == Activity.RESULT_OK && resultData != null) {
       restoreFromBackupUri(resultData.getData, canAskAccess = true)
@@ -190,7 +196,7 @@ class SetupActivity extends BaseActivity { me =>
               WalletApp.app.prefs.edit.putString(WalletApp.SIGNET_CHAIN_DATA, id).commit
             }
             WalletApp.backupSaveWorker.replaceWork(true)
-            proceedWithMnemonics(mnemonics)
+            restoreWithMnemonics(mnemonics)
           }
 
           backup.signetId match {
@@ -233,6 +239,8 @@ class SetupActivity extends BaseActivity { me =>
   def createNewWallet(view: View): Unit = {
     val twelveWordsEntropy: ByteVector = fr.acinq.eclair.randomBytes(16)
     val mnemonic = MnemonicCode.toMnemonics(twelveWordsEntropy, englishWordList)
+    // Could be left from a restore which has failed
+    WalletApp.app.prefs.edit.remove(WalletApp.SEED_BACKUP_CONFIRMED).commit
     proceedWithMnemonics(mnemonic)
   }
 
@@ -244,7 +252,7 @@ class SetupActivity extends BaseActivity { me =>
 
   def useBackupFile(view: View): Unit = startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*"), FILE_REQUEST_CODE)
 
-  def useRecoveryPhrase(view: View): Unit = showMnemonicPopup(R.string.action_recovery_phrase_title)(proceedWithMnemonics)
+  def useRecoveryPhrase(view: View): Unit = showMnemonicPopup(R.string.action_recovery_phrase_title)(restoreWithMnemonics)
 
   def showMnemonicPopup(title: Int)(onMnemonic: List[String] => Unit): Unit = {
     val mnemonicWrap = getLayoutInflater.inflate(R.layout.frag_mnemonic, null).asInstanceOf[LinearLayout]
