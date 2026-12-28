@@ -289,6 +289,11 @@
     <string name="settings_export_state_failed">Не удалось экспортировать состояние кошелька: %1$s</string>
     <string name="error_no_document_picker">На этом устройстве нет приложения для выбора файла</string>
 
+    <string name="seed_confirm_title">Подтвердите резервную копию</string>
+    <string name="seed_confirm_word_hint">Слово №%1$d</string>
+    <string name="seed_confirm_wrong">Неверное слово</string>
+    <string name="seed_confirm_success">Резервная копия подтверждена</string>
+
     <string name="settings_backup_location">Место хранения локальной резервной копии</string>
     <string name="settings_backup_location_too_old">Версия Android слишком стара для выбора директории</string>
     <string name="settings_choose_directory">Выбрать директорию</string>
