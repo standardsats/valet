@@ -50,6 +50,8 @@
 
     <string name="action_recovery_phrase_title">Frase de recuperación de la billetera</string>
     <string name="action_recovery_phrase_hint">Escriba las palabras de recuperación</string>
+    <string name="action_scan_seedqr">Escanear SeedQR</string>
+    <string name="scan_seedqr_tip">Escanee un SeedQR o CompactSeedQR de 12 palabras</string>
     <string name="title_chans">Canales Lightning</string>
 
     <string name="dialog_send">Enviar</string>
@@ -139,6 +141,8 @@
     <string name="error_scan_no_qr">No se encontró ningún código QR legible. Acérquese, mejore la iluminación o encienda la linterna.</string>
     <string name="error_camera_unavailable">No se pudo iniciar la cámara. Compruebe el permiso de la cámara e inténtelo de nuevo.</string>
     <string name="error_camera_permission">Se necesita permiso para usar la cámara al escanear. Actívelo en los ajustes de la aplicación e inténtelo de nuevo.</string>
+    <string name="error_seedqr_invalid">No es un SeedQR válido</string>
+    <string name="error_seedqr_length">Solo se admiten códigos SeedQR de 12 palabras</string>
 
     <string name="error_ln_no_chans"><![CDATA[No se puede enviar ni recibir pagos Lightning porque no hay canales abiertos.]]></string>
     <string name="error_ln_waiting"><![CDATA[No se puede enviar ni recibir pagos Lightning porque ninguno de tus canales está abierto aún.]]></string>

@@ -50,6 +50,8 @@
 
     <string name="action_recovery_phrase_title">Portemonneeherstelzin</string>
     <string name="action_recovery_phrase_hint">Voer de herstelwoorden in</string>
+    <string name="action_scan_seedqr">Scan SeedQR</string>
+    <string name="scan_seedqr_tip">Scan een SeedQR of CompactSeedQR van 12 woorden</string>
     <string name="title_chans">Lightningkanalen</string>
 
     <string name="dialog_send">Verzend</string>
@@ -132,6 +134,8 @@
     <string name="error_scan_no_qr">Geen leesbare QR-code gevonden. Kom dichterbij, zorg voor meer licht of schakel de zaklamp in.</string>
     <string name="error_camera_unavailable">De camera kon niet worden gestart. Controleer de cameratoestemming en probeer het opnieuw.</string>
     <string name="error_camera_permission">Cameratoestemming is nodig om te scannen. Schakel deze in bij de appinstellingen en probeer het opnieuw.</string>
+    <string name="error_seedqr_invalid">Geen geldige SeedQR</string>
+    <string name="error_seedqr_length">Alleen SeedQR-codes van 12 woorden worden ondersteund</string>
 
     <string name="error_ln_no_chans"><![CDATA[Kan geen Lightningbetalingen verzenden of ontvangen omdat er geen open kanalen beschikbaar zijn.]]></string>
     <string name="error_ln_waiting"><![CDATA[Kan geen Lightningbetalingen verzenden of ontvangen omdat er nog geen kanaal open is.]]></string>

@@ -50,6 +50,8 @@
 
     <string name="action_recovery_phrase_title">Frase de recuperação</string>
     <string name="action_recovery_phrase_hint">Palavras de recuperação</string>
+    <string name="action_scan_seedqr">Escanear SeedQR</string>
+    <string name="scan_seedqr_tip">Escaneie um SeedQR ou CompactSeedQR de 12 palavras</string>
     <string name="title_chans">Canais Relâmpago</string>
 
     <string name="dialog_send">Enviar</string>
@@ -139,6 +141,8 @@
     <string name="error_scan_no_qr">Nenhum código QR legível encontrado. Aproxime-se, melhore a iluminação ou ligue a lanterna.</string>
     <string name="error_camera_unavailable">Não foi possível iniciar a câmera. Verifique a permissão da câmera e tente novamente.</string>
     <string name="error_camera_permission">É necessária permissão para usar a câmera ao escanear. Ative-a nas configurações do aplicativo e tente novamente.</string>
+    <string name="error_seedqr_invalid">Não é um SeedQR válido</string>
+    <string name="error_seedqr_length">Apenas códigos SeedQR de 12 palavras são aceitos</string>
 
     <string name="error_ln_no_chans"><![CDATA[Não é possível enviar ou receber pagamentos Relâmpago porque não há nenhum canal aberto.]]></string>
     <string name="error_ln_waiting"><![CDATA[Não é possível enviar ou receber pagamentos Lightning porque nenhum de seus canais está aberto ainda.]]></string>

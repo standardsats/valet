@@ -50,6 +50,8 @@
 
     <string name="action_recovery_phrase_title">Фраза восстановления кошелька</string>
     <string name="action_recovery_phrase_hint">Введите слова из фразы</string>
+    <string name="action_scan_seedqr">Сканировать SeedQR</string>
+    <string name="scan_seedqr_tip">Отсканируйте SeedQR или CompactSeedQR из 12 слов</string>
     <string name="title_chans">Каналы Молнии</string>
 
     <string name="dialog_send">Послать</string>
@@ -139,6 +141,8 @@
     <string name="error_scan_no_qr">Не найден читаемый QR-код. Поднесите камеру ближе, улучшите освещение или включите фонарик.</string>
     <string name="error_camera_unavailable">Не удалось запустить камеру. Проверьте разрешение на доступ к камере и повторите попытку.</string>
     <string name="error_camera_permission">Для сканирования нужно разрешение на доступ к камере. Включите его в настройках приложения и повторите попытку.</string>
+    <string name="error_seedqr_invalid">Недействительный SeedQR</string>
+    <string name="error_seedqr_length">Поддерживаются только SeedQR из 12 слов</string>
 
     <string name="error_ln_no_chans"><![CDATA[Невозможно получить или отправить платеж-молнию потому что нет открытых каналов.]]></string>
     <string name="error_ln_waiting"><![CDATA[Невозможно получить или отправить платеж-молнию потому что ни один ваш канал еще не открыт.]]></string>
