@@ -251,7 +251,7 @@ class SetupActivity extends BaseActivity { me =>
     restoreOptions.setVisibility(View.VISIBLE)
   }
 
-  def useBackupFile(view: View): Unit = startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*"), FILE_REQUEST_CODE)
+  def useBackupFile(view: View): Unit = LocalBackup.openPicker(me, new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*"), FILE_REQUEST_CODE)
 
   def useRecoveryPhrase(view: View): Unit = showMnemonicPopup(R.string.action_recovery_phrase_title)(restoreWithMnemonics)
 
