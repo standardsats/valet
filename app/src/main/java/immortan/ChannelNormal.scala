@@ -2,9 +2,10 @@ package immortan
 
 import com.softwaremill.quicklens._
 import fr.acinq.bitcoin.Crypto.PrivateKey
-import fr.acinq.bitcoin.{ByteVector32, Crypto, Transaction}
+import fr.acinq.bitcoin.{ByteVector32, Crypto, OutPoint, Transaction}
 import fr.acinq.eclair._
 import fr.acinq.eclair.blockchain._
+import fr.acinq.eclair.blockchain.electrum.ElectrumClient
 import fr.acinq.eclair.blockchain.electrum.ElectrumWallet.GenerateTxResponse
 import fr.acinq.eclair.blockchain.fee.FeeratePerKw
 import fr.acinq.eclair.channel.Helpers.Closing
@@ -618,11 +619,6 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
           DATA_CLOSING(closing.commitments, closing.waitingSince, closing.mutualCloseProposed,
             closing.mutualClosePublished, lcp1Opt, rcp1Opt, rcp1NextOpt, fcp1Opt, revCp1Opt)
 
-        val isClosed: Boolean =
-          closing1.mutualClosePublished.contains(event.txConfirmedAt.tx) || lcp1Opt.exists(Closing.isLocalCommitDone) ||
-            rcp1Opt.exists(Closing.isRemoteCommitDone) || rcp1NextOpt.exists(Closing.isRemoteCommitDone) ||
-            revCp1Opt.exists(Closing.isRevokedCommitDone) || fcp1Opt.exists(Closing.isRemoteCommitDone)
-
         val overRiddenHtlcs = Closing.overriddenOutgoingHtlcs(closing1, event.txConfirmedAt.tx)
         val (timedOutHtlcs, isDustOutgoingHtlcs) = Closing.isClosingTypeAlreadyKnown(closing1) map {
           case local: Closing.LocalClose => Closing.timedoutHtlcs(closing1.commitments, local.localCommit, local.localCommitPublished, event.txConfirmedAt.tx)
@@ -631,7 +627,13 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
         } getOrElse (Set.empty, false)
 
         val settledOutgoingHtlcIds = (overRiddenHtlcs ++ timedOutHtlcs).map(_.id)
-        StoreBecomeSend(closing1.modify(_.commitments.postCloseOutgoingResolvedIds).using(_ ++ settledOutgoingHtlcIds), CLOSING)
+        val closing2 = closing1.modify(_.commitments.postCloseOutgoingResolvedIds).using(_ ++ settledOutgoingHtlcIds)
+
+        val isClosed: Boolean =
+          closing1.mutualClosePublished.contains(event.txConfirmedAt.tx) || lcp1Opt.exists(Closing.isLocalCommitDone) || isRemoteCommitDone(closing2) ||
+            revCp1Opt.exists(Closing.isRevokedCommitDone) || fcp1Opt.exists(Closing.isRemoteCommitDone)
+
+        StoreBecomeSend(closing2, CLOSING)
         for (add <- overRiddenHtlcs ++ timedOutHtlcs) events addRejectedLocally InPrincipleNotSendable(localAdd = add)
 
         Helpers.chainFeePaid(event.txConfirmedAt.tx, closing1).foreach { chainFee =>
@@ -644,11 +646,50 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
           for (add <- timedOutHtlcs) bag.addChannelTxFee(add.amountMsat.truncateToSatoshi, add.paymentHash.toHex + add.id, ChannelTxFeesTable.TAG_DUSTY_HTLC)
         }
 
-        if (isClosed) bag.db txWrap {
-          // We only remove a channel from db here, it will disapper on next restart
-          // A short id from a channel update is not used here: it may be an alias which a peer has chosen
-          bag.rmHtlcInfos(ChannelNormal htlcInfoId closing1.commitments)
-          bag.delete(closing1.channelId)
+        if (isClosed) removeFromDb(closing2)
+
+
+      case (closing: DATA_CLOSING, CurrentBlockCount(tip), CLOSING) =>
+        lazy val feeEstimator = LNParams.feeRates.info.onChainFeeConf.feeEstimator
+        // Their commit tx may have an output of our HTLC and no tx of ours which takes it back: a fee was more than that HTLC is worth when their commit tx was seen
+        // A fee may be lower by now, so a tx is made once it is worth it: a peer can not take that output with a preimage after such a tx is in a chain
+        val rcp1Opt = for (rcp <- closing.remoteCommitPublished) yield Closing.withMissingHtlcTimeoutClaims(closing.commitments, rcp, feeEstimator)
+        val rcp1NextOpt = for (rcp <- closing.nextRemoteCommitPublished) yield Closing.withMissingHtlcTimeoutClaims(closing.commitments, rcp, feeEstimator)
+        val closing1 = closing.copy(remoteCommitPublished = rcp1Opt, nextRemoteCommitPublished = rcp1NextOpt)
+
+        if (closing1 != closing) {
+          StoreBecomeSend(closing1, CLOSING)
+          val oldTimeoutTxs = remoteCommitsPublished(closing).flatMap(_.claimHtlcTimeoutTxs)
+          val newTimeoutTxs = remoteCommitsPublished(closing1).flatMap(_.claimHtlcTimeoutTxs)
+          for (tx <- newTimeoutTxs diff oldTimeoutTxs) LNParams.chainWallets.watcher ! PublishAsap(tx)
+        }
+
+        // An output which is still not worth a fee long after a timeout is given up, but only once a server tells that it is still there
+        // A tx which takes it may be in a chain and unknown to us yet: this is so right after an app is started or gets its connection back
+        for (rcp <- remoteCommitsPublished(closing1); (_, outPoint) <- Closing.abandonedOutgoingHtlcs(closing1.commitments, rcp, tip)) {
+          val scriptHash = ElectrumClient.computeScriptHash(rcp.commitTx.txOut(outPoint.index.toInt).publicKeyScript)
+          LNParams.chainWallets.pool.tell(ElectrumClient.ScriptHashListUnspent(scriptHash), receiver)
+        }
+
+
+      case (closing: DATA_CLOSING, ElectrumClient.ScriptHashListUnspentResponse(_, unspents), CLOSING) =>
+        val unspentOutPoints = unspents.map(_.outPoint).toSet
+
+        val abandonedHtlcs = for {
+          rcp <- remoteCommitsPublished(closing)
+          (add, outPoint) <- Closing.abandonedOutgoingHtlcs(closing.commitments, rcp, LNParams.blockCount.get)
+          if unspentOutPoints.contains(outPoint)
+        } yield add
+
+        if (abandonedHtlcs.nonEmpty) {
+          // Nobody has taken an output of our HTLC long after a timeout, and a payment which we relay can not wait much longer: its incoming HTLC is to be failed well before a timeout of its own
+          val closing1 = closing.modify(_.commitments.postCloseOutgoingResolvedIds).using(_ ++ abandonedHtlcs.map(_.id))
+          StoreBecomeSend(closing1, CLOSING)
+
+          for (add <- abandonedHtlcs) events addRejectedLocally InPrincipleNotSendable(localAdd = add)
+          // An amount of an HTLC stays in an output which we do not take, record it as loss
+          bag.db txWrap { for (add <- abandonedHtlcs) bag.addChannelTxFee(add.amountMsat.truncateToSatoshi, add.paymentHash.toHex + add.id, ChannelTxFeesTable.TAG_DUSTY_HTLC) }
+          if (isRemoteCommitDone(closing1)) removeFromDb(closing1)
         }
 
 
@@ -667,8 +708,8 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
         val rcp1Opt = for (rcp <- closing.remoteCommitPublished) yield Closing.withNewHtlcClaims(rcp, Closing.claimRemoteCommitTxOutputs(commits1, commits1.remoteCommit, rcp.commitTx, conf.feeEstimator))
         val closing1 = closing.copy(commitments = commits1, localCommitPublished = lcp1Opt, remoteCommitPublished = rcp1Opt, nextRemoteCommitPublished = rcp1NextOpt)
         StoreBecomeSend(closing1, CLOSING, ourFulfillMsg)
-        rcp1NextOpt.foreach(doPublish)
-        rcp1Opt.foreach(doPublish)
+        for (rcp <- rcp1NextOpt) doPublish(rcp, commits1)
+        for (rcp <- rcp1Opt) doPublish(rcp, commits1)
         lcp1Opt.foreach(doPublish)
 
       // RESTORING FROM STORED DATA
@@ -676,10 +717,10 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
       case (null, data1: DATA_CLOSING, -1) =>
         data1.mutualClosePublished.foreach(doPublish)
         data1.localCommitPublished.foreach(doPublish)
-        data1.remoteCommitPublished.foreach(doPublish)
+        for (rcp <- data1.remoteCommitPublished) doPublish(rcp, data1.commitments)
         data1.revokedCommitPublished.foreach(doPublish)
-        data1.nextRemoteCommitPublished.foreach(doPublish)
-        data1.futureRemoteCommitPublished.foreach(doPublish)
+        for (rcp <- data1.nextRemoteCommitPublished) doPublish(rcp, data1.commitments)
+        for (rcp <- data1.futureRemoteCommitPublished) doPublish(rcp, data1.commitments)
         BECOME(data1, CLOSING)
 
 
@@ -792,7 +833,7 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
       case _ => DATA_CLOSING(data1.commitments, System.currentTimeMillis, remoteCommitPublished = rcp.asSome)
     }
 
-    doPublish(rcp)
+    doPublish(rcp, data1.commitments)
   }
 
   private def handleRemoteSpentNext(commitTx: Transaction, data1: HasNormalCommitments): Unit = {
@@ -805,7 +846,7 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
       case _ => DATA_CLOSING(data1.commitments, System.currentTimeMillis, nextRemoteCommitPublished = rcp.asSome)
     }
 
-    doPublish(rcp)
+    doPublish(rcp, data1.commitments)
   }
 
   private def handleRemoteSpentFuture(commitTx: Transaction, commits: NormalCommits): Unit = {
@@ -813,7 +854,7 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
     val remoteCommitPublished = RemoteCommitPublished(commitTx, claimMainOutputTx, claimHtlcSuccessTxs = Nil, claimHtlcTimeoutTxs = Nil)
     val closing = DATA_CLOSING(commits, System.currentTimeMillis, futureRemoteCommitPublished = remoteCommitPublished.asSome)
     StoreBecomeSend(closing, CLOSING)
-    doPublish(remoteCommitPublished)
+    doPublish(remoteCommitPublished, commits)
   }
 
   private def handleRemoteSpentOther(tx: Transaction, data1: HasNormalCommitments): Unit = {
@@ -863,10 +904,26 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
     watchSpentIfNeeded(lcp.commitTx, lcp.htlcSuccessTxs ++ lcp.htlcTimeoutTxs, lcp)
   }
 
-  private def doPublish(rcp: RemoteCommitPublished): Unit = {
+  private def doPublish(rcp: RemoteCommitPublished, commits: NormalCommits): Unit = {
     publishIfNeeded(rcp.claimMainOutputTx ++ rcp.claimHtlcSuccessTxs ++ rcp.claimHtlcTimeoutTxs, rcp)
     watchSpentIfNeeded(rcp.commitTx, rcp.claimHtlcTimeoutTxs ++ rcp.claimHtlcSuccessTxs, rcp)
     watchConfirmedIfNeeded(List(rcp.commitTx) ++ rcp.claimMainOutputTx, rcp)
+
+    // A tx which takes our HTLC back after a timeout is not made when its fee is more than that HTLC is worth, and a peer can still take such an HTLC with a preimage
+    // So an output of each HTLC of ours is watched on its own: a preimage is a proof of a payment which we send, and a payment which we relay is fulfilled for us with it
+    // It is watched until a tx which takes it is confirmed, whatever is known about its HTLC by then: an app which is started is to see that tx once again for a channel to get done
+    for ((_, outPoint) <- Closing.outgoingHtlcOutputs(commits, rcp.commitTx) if !rcp.irrevocablySpent.contains(outPoint)) LNParams.chainWallets.watcher ! WatchSpent(receiver, rcp.commitTx, outPoint.index.toInt, BITCOIN_OUTPUT_SPENT)
+  }
+
+  private def remoteCommitsPublished(closing: DATA_CLOSING): List[RemoteCommitPublished] = closing.remoteCommitPublished.toList ++ closing.nextRemoteCommitPublished
+
+  private def isRemoteCommitDone(closing: DATA_CLOSING): Boolean = remoteCommitsPublished(closing).exists(Closing.isRemoteCommitDone(closing.commitments, _))
+
+  private def removeFromDb(closing: DATA_CLOSING): Unit = bag.db txWrap {
+    // We only remove a channel from db here, it will disapper on next restart
+    // A short id from a channel update is not used here: it may be an alias which a peer has chosen
+    bag.rmHtlcInfos(ChannelNormal htlcInfoId closing.commitments)
+    bag.delete(closing.channelId)
   }
 
   private def doPublish(rcp: RevokedCommitPublished): Unit = {
