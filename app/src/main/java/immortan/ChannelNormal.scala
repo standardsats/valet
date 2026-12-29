@@ -682,7 +682,8 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
 
       case (null, data1: HasNormalCommitments, -1) =>
         watchConfirmedSpent(data1.commitments, watchConfirmed = false, watchSpent = true)
-        BECOME(data1, SLEEPING)
+        // An app could have been stopped while a channel was open: what is stored has unsigned updates then, they are dropped as on any disconnect
+        BECOME(maybeRevertUnsignedOutgoing(data1)._1, SLEEPING)
 
 
       case (_, remote: Fail, _) =>

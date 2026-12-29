@@ -76,17 +76,11 @@ class RevealedPreimageSpec {
 
   var sent = Vector.empty[LightningMessage]
   var errors = Vector.empty[Throwable]
+  var stored = Option.empty[PersistentChannelData]
   // Preimages of payments which are complete, a payment FSM reveals these
   var revealed = Set.empty[ByteVector32]
 
-  val chan: ChannelNormal = new ChannelNormal(new MemoryChannelBag) {
-    def SEND(messages: LightningMessage*): Unit = sent ++= messages
-    def STORE(data1: PersistentChannelData): PersistentChannelData = data1
-  }
-
-  def ourCommits: NormalCommits = chan.data.asInstanceOf[DATA_NORMAL].commitments
-
-  chan.listeners = Set(new ChannelListener {
+  val listener: ChannelListener = new ChannelListener {
     override def onException: PartialFunction[ChannelListener.Malfunction, Unit] = { case (error, _, _) => errors :+= error }
 
     // This is what ChannelMaster does once HTLCs get cross-signed: a preimage of a complete payment is revealed, then a channel is asked to sign
@@ -94,7 +88,17 @@ class RevealedPreimageSpec {
       for (UpdateAddHtlcExt(theirAdd, _) <- ourCommits.crossSignedIncoming; preimage <- revealed if theirAdd.paymentHash == Crypto.sha256(preimage)) chan process CMD_FULFILL_HTLC(preimage, theirAdd)
       chan process CMD_SIGN
     }
-  })
+  }
+
+  def makeChannel: ChannelNormal = new ChannelNormal(new MemoryChannelBag) {
+    def SEND(messages: LightningMessage*): Unit = sent ++= messages
+    def STORE(data1: PersistentChannelData): PersistentChannelData = { stored = Some(data1); data1 }
+    listeners = Set(listener)
+  }
+
+  var chan: ChannelNormal = makeChannel
+
+  def ourCommits: NormalCommits = chan.data.asInstanceOf[DATA_NORMAL].commitments
 
   // A channel has one thread for all its work, and its work makes more work for it: all of that is done when this returns
   def inChannel[T](work: => T): T = {
@@ -131,15 +135,22 @@ class RevealedPreimageSpec {
     case _ => None
   }
 
-  // A side which follows the protocol forgets updates which another side has not signed before a disconnect
+  // A side which follows the protocol forgets updates which were not signed before a disconnect, its own updates too
   def theyReconnect: ChannelReestablish = {
-    theirs = theirs.copy(remoteChanges = theirs.remoteChanges.copy(proposed = Nil))
+    val theirUnsignedAdds = theirs.localChanges.proposed.collect { case add: UpdateAddHtlc => add }
+    theirs = theirs.copy(localChanges = theirs.localChanges.copy(proposed = Nil), remoteChanges = theirs.remoteChanges.copy(proposed = Nil), localNextHtlcId = theirs.localNextHtlcId - theirUnsignedAdds.size)
     ChannelReestablish(fixture.channelId, theirs.localCommit.index + 1, theirs.remoteCommit.index, ourParams.keys.commitmentSecret(theirs.remoteCommit.index - 1), theirParams.keys.commitmentPoint(theirs.localCommit.index))
   }
 
   def start: Unit = inChannel {
     val ours = commitsOf(ourParams, theirParams, localBalance = MilliSatoshi(400000000L), remoteBalance = MilliSatoshi(600000000L))
     chan.become(DATA_NORMAL(ours, shortChannelId = 1L), OPEN)
+  }
+
+  // An app is stopped with no notice and is started again: a new channel gets what was stored last
+  def restart: Unit = inChannel {
+    chan = makeChannel
+    chan process stored.get
   }
 
   // We know a preimage of their HTLC, they know it too, and they do not sign its removal: this HTLC must be taken on chain before it expires
