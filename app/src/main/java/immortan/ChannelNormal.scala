@@ -367,8 +367,8 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
         val (commits1, commitSigMessage, nextRemoteCommit) = norm.commitments.sendCommit
         val out = Transactions.trimOfferedHtlcs(norm.commitments.remoteParams.dustLimit, nextRemoteCommit.spec, norm.commitments.channelFeatures.commitmentFormat)
         val in = Transactions.trimReceivedHtlcs(norm.commitments.remoteParams.dustLimit, nextRemoteCommit.spec, norm.commitments.channelFeatures.commitmentFormat)
-        // This includes hashing and db calls on potentially dozens of in-flight HTLCs, do this in separate thread but throw if it fails to know early
-        Rx.ioQueue.foreach(_ => bag.putHtlcInfos(out ++ in, ChannelNormal.htlcInfoId(norm.commitments), nextRemoteCommit.index), throw _)
+        // This is stored before our signature is sent: a peer has a new commit tx once it gets our signature, and its HTLC outputs can not be punished without this data
+        bag.putHtlcInfos(out ++ in, ChannelNormal.htlcInfoId(norm.commitments), nextRemoteCommit.index)
         StoreBecomeSend(norm.copy(commitments = commits1), OPEN, commitSigMessage)
 
 

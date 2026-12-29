@@ -1,10 +1,13 @@
 package immortan
 
+import java.util.concurrent.{CountDownLatch, TimeUnit}
+
 import fr.acinq.bitcoin._
 import fr.acinq.eclair._
 import fr.acinq.eclair.blockchain.{TxConfirmedAt, WatchEventConfirmed}
 import fr.acinq.eclair.channel.Helpers.Closing
 import fr.acinq.eclair.channel._
+import fr.acinq.eclair.transactions.DirectedHtlc
 import fr.acinq.eclair.wire._
 import immortan.Channel.{CLOSING, OPEN}
 import immortan.crypto.Tools.none
@@ -19,16 +22,13 @@ class HtlcInfoSpec {
   val theirAdd: UpdateAddHtlc = fixture.add(0L, MilliSatoshi(50000000L), preimage1)
   val closingTx: Transaction = Transaction(version = 2, txIn = TxIn(commitInput.outPoint, ByteVector.empty, 0xffffffffL) :: Nil, txOut = TxOut(Satoshi(990000L), ourParams.defaultFinalScriptPubKey) :: Nil, lockTime = 0L)
 
-  // HTLC infos are stored by another thread
-  def eventually(check: => Boolean): Boolean = (1 to 200).exists { _ => check || { Thread.sleep(25L); false } }
-
   // Their HTLC gets cross-signed and then fulfilled: this returns their commit tx which has this HTLC, it is revoked by now
   def theirRevokedCommitTx: Transaction = {
     start
     weGet(theyGet(weGet(theyOffer(theirAdd), theySign)):_*)
     val commitTx = theirs.localCommit.publishableTxs.commitTx.tx
     weGet(theyGet(weGet(CMD_FULFILL_HTLC(preimage1, theirAdd), CMD_SIGN)):_*)
-    assertTrue(eventually(bag.htlcInfos(commitNumer = 1L).nonEmpty))
+    assertTrue(bag.htlcInfos(commitNumer = 1L).nonEmpty)
     commitTx
   }
 
@@ -66,6 +66,57 @@ class HtlcInfoSpec {
 
     // Once another channel is gone, a peer of the first channel publishes a revoked commit tx: its HTLC output is still punished
     assertEquals(1, Closing.claimRevokedRemoteCommitTxOutputs(ourCommits, revokedTx, bag, fixture.feeEstimator).get.htlcPenaltyTxs.size)
+  }
+
+  // They have offered and signed an HTLC, we sign it now: once they have our signature they have a commit tx with this HTLC
+  // This returns what a channel which stores HTLC infos in a given way has sent to a peer
+  def weSignTheirHtlc(onStore: => Unit)(onSend: => Unit): Vector[LightningMessage] = {
+    var sent = Vector.empty[LightningMessage]
+
+    val channelBag = new MemoryChannelBag {
+      override def putHtlcInfos(htlcs: Seq[DirectedHtlc], sid: Long, commitNumber: Long): Unit = {
+        onStore
+        super.putHtlcInfos(htlcs, sid, commitNumber)
+        stored.countDown
+      }
+    }
+
+    val channel = new ChannelNormal(channelBag) {
+      def SEND(messages: LightningMessage*): Unit = { sent ++= messages; onSend }
+      def STORE(data1: PersistentChannelData): PersistentChannelData = data1
+    }
+
+    val commits = commitsOf(ourParams, theirParams, localBalance = MilliSatoshi(400000000L), remoteBalance = MilliSatoshi(600000000L))
+    val commits1 = commits.copy(remoteChanges = RemoteChanges(proposed = Nil, acked = theirAdd :: Nil), remoteNextHtlcId = 1L)
+
+    inChannel {
+      channel.become(DATA_NORMAL(commits1, shortChannelId = 1L), OPEN)
+      channel process CMD_SIGN
+    }
+
+    inChannel(sent)
+  }
+
+  val (signatureSent, stored) = (new CountDownLatch(1), new CountDownLatch(1))
+
+  @Test
+  def htlcInfosAreStoredBeforeOurSignatureIsSent: Unit = {
+    var storedOnSignature = Option.empty[Boolean]
+    // Storage takes a while: a channel which does not wait for it sends a signature in the meantime, and this is seen right when a signature is sent
+    val sent = weSignTheirHtlc(signatureSent.await(300L, TimeUnit.MILLISECONDS)) {
+      storedOnSignature = Some(stored.getCount == 0L)
+      signatureSent.countDown
+    }
+
+    assertTrue(sent.exists(_.isInstanceOf[CommitSig]))
+    assertEquals(Some(true), storedOnSignature)
+  }
+
+  @Test
+  def signatureIsNotSentWhenHtlcInfosAreNotStored: Unit = {
+    // A peer who has our signature has a commit tx whose HTLC outputs can not be punished once that tx is revoked
+    val sent = weSignTheirHtlc(throw new RuntimeException("No space left"))(none)
+    assertEquals(Vector.empty, sent)
   }
 
   @Test
