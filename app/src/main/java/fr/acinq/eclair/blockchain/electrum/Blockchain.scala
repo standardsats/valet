@@ -198,6 +198,27 @@ object Blockchain {
     }
   }
 
+  /**
+    * Validate the difficulty target of a header which starts a new re-targeting period
+    *
+    * On mainnet this target follows from the previous period: a header with any other target, however easy, is not
+    * a part of the chain. Without this check a server could extend our chain at no cost once it reaches a new period.
+    *
+    * @param height height of the header; must be a multiple of 2016
+    * @param header first header of a new re-targeting period
+    * @param parent header which comes before it, the last one of the previous period
+    * @throws Exception if the difficulty target is not the one which the previous period asks for
+    */
+  def validateRetargeting(blockchain: Blockchain, height: Int, header: BlockHeader, parent: BlockHeader): Unit = blockchain.chainHash match {
+    case Block.LivenetGenesisBlock.hash =>
+      // our best chain starts at a re-targeting height and ends at the parent or after it, so it has the whole previous period
+      val firstInPeriod = blockchain.getHeader(height - RETARGETING_PERIOD)
+      require(firstInPeriod.isDefined, s"cannot find the header at ${height - RETARGETING_PERIOD} to check the difficulty target of $header")
+      val bits = BlockHeader.calculateNextWorkRequired(parent, firstInPeriod.get.time)
+      require(header.bits == bits, s"header invalid difficulty target for $header, it should be $bits")
+    case _ => () // no difficulty check on testnet, and no re-targeting on regtest
+  }
+
   def addHeadersChunk(blockchain: Blockchain, height: Int, headers: Seq[BlockHeader]): Blockchain = {
     if (headers.length > RETARGETING_PERIOD) {
       val blockchain1 = Blockchain.addHeadersChunk(blockchain, height, headers.take(RETARGETING_PERIOD))
@@ -225,6 +246,8 @@ object Blockchain {
       case _ if height == blockchain.height + 1 =>
         // attach at our best chain
         require(headers.head.hashPreviousBlock == blockchain.bestchain.last.hash)
+        // no checkpoint covers this chunk, so the difficulty target of its first header is checked against our best chain
+        validateRetargeting(blockchain, height, headers.head, blockchain.bestchain.last.header)
         val blockIndex = BlockIndex(headers.head, height, None, blockchain.bestchain.last.chainwork + Blockchain.chainWork(headers.head))
         val indexes = headers.tail.foldLeft(Vector(blockIndex)) {
           case (indexes1, header) => indexes1 :+ BlockIndex(header, indexes1.last.height + 1, Some(indexes1.last), indexes1.last.chainwork + Blockchain.chainWork(header))
@@ -245,6 +268,9 @@ object Blockchain {
           // check difficulty target, which should be the same as for the parent block
           // we only check this on mainnet, on testnet rules are much more lax
           require(header.bits == parent.header.bits, s"header invalid difficulty target for ${header}, it should be ${parent.header.bits}")
+        } else if (height % RETARGETING_PERIOD == 0) {
+          // a header which starts a new re-targeting period is not allowed to pick its own difficulty target either
+          validateRetargeting(blockchain, height, header, parent.header)
         }
         val blockIndex = BlockIndex(header, height, Some(parent), parent.chainwork + Blockchain.chainWork(header))
         val headersMap1 = blockchain.headersMap + (blockIndex.hash -> blockIndex)

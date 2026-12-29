@@ -23,16 +23,17 @@ object ElectrumChainSync {
   // A chain without checkpoints in assets (regtest, a custom signet) starts from its genesis block until it has saved headers
   // If anything at all goes wrong, the chain starts from the checkpoints in assets or from the genesis block
   def loadChain(chainHash: ByteVector32, assetCheckpoints: Vector[CheckPoint], headerDb: HeaderDb): Blockchain = {
-    val checkpoints = Try(CheckPoint.extend(assetCheckpoints, headerDb)) getOrElse assetCheckpoints
+    def chainFrom(checkpoints: Vector[CheckPoint] = Vector.empty): Blockchain = if (checkpoints.isEmpty) genesisChain(chainHash) else Blockchain.fromCheckpoints(checkpoints = checkpoints, chainhash = chainHash)
 
-    if (checkpoints.isEmpty) {
-      val headers = headerDb.getHeaders(startHeight = 1, maxCount = Int.MaxValue)
-      Try apply Blockchain.addHeaders(genesisChain(chainHash), 1, headers) getOrElse genesisChain(chainHash)
-    } else {
-      val blockchain = Blockchain.fromCheckpoints(checkpoints = checkpoints, chainhash = chainHash)
-      val headers = headerDb.getHeaders(startHeight = checkpoints.size * RETARGETING_PERIOD, maxCount = Int.MaxValue)
-      Try apply Blockchain.addHeadersChunk(blockchain, checkpoints.size * RETARGETING_PERIOD, headers) getOrElse blockchain
+    val blockchainTry = Try {
+      val checkpoints = CheckPoint.extend(chainHash, assetCheckpoints, headerDb)
+      // Headers which come after the last checkpoint are validated as new ones are
+      val startHeight = if (checkpoints.isEmpty) 1 else checkpoints.size * RETARGETING_PERIOD
+      Blockchain.addHeaders(chainFrom(checkpoints), startHeight, headerDb.getHeaders(startHeight, maxCount = Int.MaxValue))
     }
+
+    // Saved headers which can not be trusted go, wherever a bad one is: a header is not saved while another one has its height, so good headers could not replace these
+    blockchainTry getOrElse { headerDb.removeAllHeaders; chainFrom(assetCheckpoints) }
   }
 }
 
