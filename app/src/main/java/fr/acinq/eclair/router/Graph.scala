@@ -15,7 +15,8 @@ object Graph {
     override def compare(that: RichWeight): Int = weight.compareTo(that.weight)
   }
 
-  case class WeightedNode(key: PublicKey, weight: RichWeight)
+  // A path has edges from this node to a target, a weight is a weight of this very path
+  case class WeightedNode(key: PublicKey, weight: RichWeight, path: List[GraphEdge] = Nil)
 
   case class WeightedPath(path: Seq[GraphEdge], weight: RichWeight)
 
@@ -60,10 +61,10 @@ object Graph {
     val initialCapacity = 100
 
     val bestWeights = new DefaultHashMap[PublicKey, RichWeight](RichWeight(List(Long.MaxValue.msat), Int.MaxValue, CltvExpiryDelta(Int.MaxValue), Double.MaxValue), initialCapacity)
-    val bestEdges = new java.util.HashMap[PublicKey, GraphEdge](initialCapacity)
 
     // We want the elements with smallest weight first, hence the reverse
     val toExplore = mutable.PriorityQueue.empty[WeightedNode](NodeComparator.reverse)
+    var shortestPath = List.empty[GraphEdge]
     var targetFound = false
 
     // initialize the queue and cost array with the initial weight
@@ -87,33 +88,21 @@ object Graph {
           if (boundaries(neighborWeight) && !ignoreEdges.contains(edge.desc) && !ignoreVertices.contains(neighbor) && !ignoreDirections.contains(edge.desc.toDirection) && canRelayAmount) {
             // if this path between neighbor and the target has a shorter distance than previously known, we select it
             if (neighborWeight.weight < bestWeights.getOrDefaultValue(neighbor).weight) {
-              // update the best edge for this vertex
-              bestEdges.put(neighbor, edge)
-              // add this updated node to the list for further exploration
-              toExplore enqueue WeightedNode(neighbor, neighborWeight) // O(1)
+              // add this updated node to the list for further exploration, it gets a path which its weight is made of
+              // a node which is taken from a queue may have got a better weight meanwhile: boundaries were checked for its own path,
+              // and they do not hold if its edge is put together with a path of a better weight, so a path is never made of the best edges
+              toExplore enqueue WeightedNode(neighbor, neighborWeight, edge :: current.path) // O(1)
               // update the minimum known distance array
               bestWeights.put(neighbor, neighborWeight)
             }
           }
         }
       } else {
-        targetFound = true
+        shortestPath = current.path
       }
     }
 
-    if (targetFound) {
-      val edgePath = new mutable.ArrayBuffer[GraphEdge]
-      var current = bestEdges.get(sourceNode)
-
-      while (null != current) {
-        edgePath += current
-        current = bestEdges.get(current.desc.to)
-      }
-
-      edgePath
-    } else {
-      Seq.empty
-    }
+    shortestPath
   }
 
   private def addEdgeFees(edge: GraphEdge, amountToForward: MilliSatoshi): MilliSatoshi = {
