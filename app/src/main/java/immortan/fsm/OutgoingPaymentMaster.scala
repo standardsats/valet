@@ -280,6 +280,8 @@ trait OutgoingPaymentListener {
 }
 
 class OutgoingPaymentSender(val fullTag: FullPaymentTag, val listeners: Iterable[OutgoingPaymentListener], opm: OutgoingPaymentMaster) extends StateMachine[OutgoingPaymentSenderData] { me =>
+  // A timer has its own thread, while a payment is changed by a thread of its master only: otherwise a payment could be aborted while its part is being sent
+  override def processTick(tick: => Unit): Unit = scala.concurrent.Future(tick)(Channel.channelContext)
   become(OutgoingPaymentSenderData(SendMultiPart(fullTag, Right(LNParams.minInvoiceExpiryDelta), SplitInfo(0L.msat, 0L.msat), LNParams.routerConf, invalidPubKey, None, None), Map.empty), INIT)
 
   def doProcess(msg: Any): Unit = (msg, state) match {

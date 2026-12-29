@@ -15,6 +15,7 @@ import immortan.crypto.{CanBeShutDown, StateMachine}
 import immortan.fsm.IncomingPaymentProcessor._
 import immortan.fsm.PaymentFailure.Failures
 
+import scala.concurrent.Future
 import scala.util.Success
 
 
@@ -29,6 +30,10 @@ object IncomingPaymentProcessor {
 }
 
 sealed trait IncomingPaymentProcessor extends StateMachine[IncomingProcessorData] with CanBeShutDown { me =>
+  // A timer and a user have their own threads, while a payment and its channels are changed by one thread only: otherwise a payment could be failed while it is being fulfilled
+  def process(cmd: Any): Unit = Future(me doProcess cmd)(Channel.channelContext)
+  override def processTick(tick: => Unit): Unit = Future(tick)(Channel.channelContext)
+
   lazy val tuple: (FullPaymentTag, IncomingPaymentProcessor) = (fullTag, me)
   var lastAmountIn: MilliSatoshi = MilliSatoshi(0L)
   var isHolding: Boolean = false

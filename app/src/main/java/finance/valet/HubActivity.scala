@@ -895,8 +895,8 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
           if (shouldRetry) addFlowChip(extraInfo, getString(popup_retry), R.drawable.border_yellow, _ => retryPayment(LNParams.cm.feeReserve(info.sent), info))
 
           incomingFSMOpt.filter(info.isActivelyHolding).foreach { fsm =>
-            addFlowChip(extraInfo, getString(dialog_accept), R.drawable.border_green, _ => fsm doProcess IncomingPaymentProcessor.CMDReleaseHold)
-            addFlowChip(extraInfo, getString(dialog_cancel), R.drawable.border_yellow, _ => fsm doProcess IncomingPaymentProcessor.CMDTimeout)
+            addFlowChip(extraInfo, getString(dialog_accept), R.drawable.border_green, _ => fsm process IncomingPaymentProcessor.CMDReleaseHold)
+            addFlowChip(extraInfo, getString(dialog_cancel), R.drawable.border_yellow, _ => fsm process IncomingPaymentProcessor.CMDTimeout)
           }
 
           for (action <- info.action if info.status == PaymentStatus.SUCCEEDED) {
