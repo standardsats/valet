@@ -1,0 +1,214 @@
+package immortan
+
+import java.util.concurrent.{LinkedBlockingQueue, TimeUnit}
+
+import akka.actor.{Actor, ActorRef, Props}
+import fr.acinq.bitcoin.{OutPoint, Satoshi, Transaction}
+import fr.acinq.eclair.blockchain.electrum.ElectrumClient
+import fr.acinq.eclair.blockchain.electrum.ElectrumClient.{ScriptHashListUnspent, ScriptHashListUnspentResponse, UnspentItem}
+import fr.acinq.eclair.blockchain.fee.{FeeEstimator, FeeratePerKw, FeeratesPerKw}
+import fr.acinq.eclair.blockchain._
+import fr.acinq.eclair.channel.Helpers.Closing
+import fr.acinq.eclair.channel._
+import fr.acinq.eclair.transactions.RemoteFulfill
+import fr.acinq.eclair.wire.{LightningMessage, UpdateAddHtlc}
+import immortan.crypto.Tools.none
+import immortan.utils.{FeeRates, FeeRatesInfo}
+import org.junit.Assert.{assertEquals, assertTrue}
+import org.junit.Test
+
+class HtlcOutputWatchSpec {
+  val unrevoked = new UnrevokedHtlcSpec
+  val ourAdd: UpdateAddHtlc = unrevoked.ourAdd
+  // A tx which takes our HTLC back after a timeout pays a fee which is more than this HTLC is worth at a high feerate
+  val (highFeerate, lowFeerate) = (FeeratePerKw(Satoshi(500000L)), FeeratePerKw(Satoshi(2500L)))
+  val highFeeEstimator: FeeEstimator = new FeeEstimator { def getFeeratePerKw(target: Int): FeeratePerKw = highFeerate }
+
+  // A watcher of a chain and a pool of servers put what they are asked for here
+  val asked = new LinkedBlockingQueue[Any]
+  val bag = new MemoryChannelBag
+
+  var stored = Option.empty[PersistentChannelData]
+  var fulfilled = Vector.empty[RemoteFulfill]
+  var failed = Vector.empty[UpdateAddHtlc]
+
+  val listener: ChannelListener = new ChannelListener {
+    override def addRejectedLocally(reason: LocalReject): Unit = failed :+= reason.localAdd
+    override def fulfillReceived(fulfill: RemoteFulfill): Unit = fulfilled :+= fulfill
+  }
+
+  def setFeerate(feerate: FeeratePerKw): Unit = {
+    val feerates = FeeratesPerKw(feerate, feerate, feerate, feerate, feerate, feerate, feerate, feerate, feerate)
+    LNParams.feeRates.info = FeeRatesInfo(feerates, history = Nil, stamp = 0L)
+  }
+
+  def withWatcher[T](work: => T): T = {
+    val recorder: ActorRef = LNParams.system actorOf Props(new Actor { def receive: Receive = { case message => asked put message } })
+    val (chainWallets0, feeRates0, blockCount0) = (LNParams.chainWallets, LNParams.feeRates, LNParams.blockCount.get)
+
+    LNParams.chainWallets = WalletExt(wallets = Nil, catcher = null, sync = null, pool = recorder, watcher = recorder, params = null)
+    LNParams.feeRates = new FeeRates(new NoDataBag)
+    setFeerate(highFeerate)
+
+    try work finally {
+      LNParams.blockCount.set(blockCount0)
+      LNParams.chainWallets = chainWallets0
+      LNParams.feeRates = feeRates0
+      LNParams.system stop recorder
+    }
+  }
+
+  def makeChannel: ChannelNormal = new ChannelNormal(bag) {
+    def SEND(messages: LightningMessage*): Unit = none
+    def STORE(data1: PersistentChannelData): PersistentChannelData = { stored = Some(data1); data1 }
+    listeners = Set(listener)
+  }
+
+  // Each message which a channel has sent to a watcher and to a pool by now
+  def askedByNow: Vector[Any] = {
+    unrevoked.harness.inChannel(none)
+    // A message from a channel is in a mailbox of an actor at this point, a marker comes after it: a test fails if a marker does not come
+    LNParams.chainWallets.watcher ! "marker"
+    Stream.continually(asked.poll(10L, TimeUnit.SECONDS)).map(Option(_).get).takeWhile(_ != "marker").toVector
+  }
+
+  def confirmed(tx: Transaction): WatchEventConfirmed = WatchEventConfirmed(BITCOIN_TX_CONFIRMED(tx), TxConfirmedAt(blockHeight = 400000, tx), txIndex = 0)
+
+  def allOutgoing(chan: ChannelNormal): Set[UpdateAddHtlc] = chan.data.asInstanceOf[DATA_CLOSING].commitments.allOutgoing
+
+  // They publish their commit tx which has our HTLC, fees are high at that time, so we have no tx which takes this HTLC back
+  // This returns a channel which is closing, their commit tx, an output of our HTLC there and their tx which takes it with a preimage
+  def theyPublishCommitTx: (ChannelNormal, Transaction, OutPoint, Transaction) = {
+    unrevoked.weOfferAndBothSign
+    val (theirCommitTx, theirSuccessTx) = unrevoked.theirTxs(unrevoked.harness.preimage1)
+    val published = Closing.claimRemoteCommitTxOutputs(unrevoked.ours, unrevoked.ours.remoteCommit, theirCommitTx, highFeeEstimator)
+    assertEquals(Nil, published.claimHtlcTimeoutTxs)
+
+    val Seq(Tuple2(add, outPoint)) = Closing.outgoingHtlcOutputs(unrevoked.ours, theirCommitTx)
+    assertEquals(ourAdd.amountMsat.truncateToSatoshi, theirCommitTx.txOut(outPoint.index.toInt).amount)
+    assertEquals(ourAdd, add)
+
+    val chan = makeChannel
+    unrevoked.harness.inChannel(chan process DATA_CLOSING(unrevoked.ours, waitingSince = 0L, remoteCommitPublished = Some(published)))
+    (chan, theirCommitTx, outPoint, theirSuccessTx)
+  }
+
+  def isWatched(messages: Seq[Any], outPoint: OutPoint): Boolean = messages.exists {
+    case watch: WatchSpent => watch.txId == outPoint.txid && watch.outputIndex == outPoint.index
+    case _ => false
+  }
+
+  @Test
+  def outputOfOurHtlcIsWatchedWhenNoTxTakesItBack: Unit = withWatcher {
+    val (_, _, outPoint, _) = theyPublishCommitTx
+    // An output of our HTLC is still theirs to take with a preimage, a channel must see that: this is a proof of a payment, and a payment which we relay is fulfilled for us with it
+    assertTrue(isWatched(askedByNow, outPoint))
+  }
+
+  @Test
+  def channelStaysWhileOutputOfOurHtlcIsNotTaken: Unit = withWatcher {
+    val (chan, theirCommitTx, outPoint, theirSuccessTx) = theyPublishCommitTx
+    unrevoked.harness.inChannel(chan process confirmed(theirCommitTx))
+    // Nothing is left for us to take from their commit tx, but they can still take our HTLC from it
+    assertEquals(Vector.empty, bag.deleted)
+    assertEquals(Set(ourAdd), allOutgoing(chan))
+    askedByNow
+
+    // An app is started once again, a channel is made of what is stored
+    val chan1 = makeChannel
+    unrevoked.harness.inChannel(chan1 process stored.get)
+    assertTrue(isWatched(askedByNow, outPoint))
+
+    // They take our HTLC with a preimage long after that
+    unrevoked.harness.inChannel(chan1 process WatchEventSpent(BITCOIN_OUTPUT_SPENT, theirSuccessTx))
+    assertEquals(Vector(RemoteFulfill(ourAdd, unrevoked.harness.preimage1)), fulfilled)
+    assertEquals(Vector.empty, bag.deleted)
+
+    unrevoked.harness.inChannel(chan1 process confirmed(theirSuccessTx))
+    assertEquals(Vector(ourAdd.channelId), bag.deleted)
+    assertEquals(Vector.empty, failed)
+  }
+
+  @Test
+  def outputOfOurHtlcIsWatchedUntilTxWhichTakesItIsConfirmed: Unit = withWatcher {
+    val (chan, theirCommitTx, outPoint, theirSuccessTx) = theyPublishCommitTx
+    unrevoked.harness.inChannel(chan process confirmed(theirCommitTx))
+    // They take our HTLC with a preimage, a payment is fulfilled with it right away, and an app is stopped before their tx is confirmed
+    unrevoked.harness.inChannel(chan process WatchEventSpent(BITCOIN_OUTPUT_SPENT, theirSuccessTx))
+    assertEquals(Vector(RemoteFulfill(ourAdd, unrevoked.harness.preimage1)), fulfilled)
+    assertEquals(Set.empty, allOutgoing(chan))
+    askedByNow
+
+    // A watcher of an app which is started knows nothing of what it was asked before, and a channel is done only once it sees their tx confirmed
+    val chan1 = makeChannel
+    unrevoked.harness.inChannel(chan1 process stored.get)
+    assertTrue(isWatched(askedByNow, outPoint))
+
+    unrevoked.harness.inChannel(chan1 process WatchEventSpent(BITCOIN_OUTPUT_SPENT, theirSuccessTx))
+    assertTrue(askedByNow.exists { case watch: WatchConfirmed => watch.txId == theirSuccessTx.txid case _ => false })
+    assertEquals(Vector.empty, bag.deleted)
+
+    unrevoked.harness.inChannel(chan1 process confirmed(theirSuccessTx))
+    assertEquals(Vector(ourAdd.channelId), bag.deleted)
+    assertEquals(Vector.empty, failed)
+  }
+
+  @Test
+  def txWhichTakesOurHtlcBackIsMadeOnceFeeGetsLower: Unit = withWatcher {
+    val (chan, theirCommitTx, outPoint, _) = theyPublishCommitTx
+    unrevoked.harness.inChannel(chan process confirmed(theirCommitTx))
+    unrevoked.harness.inChannel(chan process CurrentBlockCount(400001L))
+    assertEquals(Vector.empty, askedByNow collect { case publish: PublishAsap => publish })
+
+    setFeerate(lowFeerate)
+    unrevoked.harness.inChannel(chan process CurrentBlockCount(400002L))
+    val Vector(timeoutTx) = askedByNow collect { case publish: PublishAsap => publish.tx }
+    assertEquals(stored.get.asInstanceOf[DATA_CLOSING].remoteCommitPublished.get.claimHtlcTimeoutTxs, List(timeoutTx))
+    assertEquals(ourAdd.cltvExpiry.underlying, timeoutTx.lockTime)
+    assertEquals(outPoint, timeoutTx.txIn.head.outPoint)
+
+    // This tx is made once and stays as it is, whatever a fee is later
+    unrevoked.harness.inChannel(chan process CurrentBlockCount(400003L))
+    assertEquals(Vector.empty, askedByNow collect { case publish: PublishAsap => publish })
+    assertEquals(Vector.empty, bag.deleted)
+    assertEquals(Vector.empty, failed)
+
+    unrevoked.harness.inChannel(chan process confirmed(timeoutTx))
+    assertEquals(Vector(ourAdd.channelId), bag.deleted)
+    assertEquals(Vector(ourAdd), failed)
+  }
+
+  @Test
+  def htlcIsGivenUpOnceItsOutputStaysLongAfterTimeout: Unit = withWatcher {
+    val (chan, theirCommitTx, outPoint, _) = theyPublishCommitTx
+    val scriptHash = ElectrumClient.computeScriptHash(theirCommitTx.txOut(outPoint.index.toInt).publicKeyScript)
+    val unspent = UnspentItem(theirCommitTx.txid, outPoint.index.toInt, theirCommitTx.txOut(outPoint.index.toInt).amount.toLong, height = 400000L)
+    val lastBlock = ourAdd.cltvExpiry.underlying + LNParams.blocksPerDay
+    assertEquals(outPoint, unspent.outPoint)
+
+    unrevoked.harness.inChannel(chan process confirmed(theirCommitTx))
+    // A timeout of our HTLC was not that long ago, a server is not asked yet
+    LNParams.blockCount.set(lastBlock)
+    unrevoked.harness.inChannel(chan process CurrentBlockCount(lastBlock))
+    assertEquals(Vector.empty, askedByNow collect { case request: ScriptHashListUnspent => request })
+    // Nothing is given up before that, whatever a server tells
+    unrevoked.harness.inChannel(chan process ScriptHashListUnspentResponse(scriptHash, unspent :: Nil))
+    assertEquals(Set(ourAdd), allOutgoing(chan))
+
+    LNParams.blockCount.set(lastBlock + 1L)
+    unrevoked.harness.inChannel(chan process CurrentBlockCount(lastBlock + 1L))
+    assertEquals(Vector(ScriptHashListUnspent(scriptHash)), askedByNow collect { case request: ScriptHashListUnspent => request })
+
+    // A server tells that an output is not there any more: a tx which takes it is on its way to us
+    unrevoked.harness.inChannel(chan process ScriptHashListUnspentResponse(scriptHash, Nil))
+    assertEquals(Set(ourAdd), allOutgoing(chan))
+    assertEquals(Vector.empty, bag.deleted)
+    assertEquals(Vector.empty, failed)
+
+    // A server tells that an output is still there
+    unrevoked.harness.inChannel(chan process ScriptHashListUnspentResponse(scriptHash, unspent :: Nil))
+    assertEquals(Vector(ourAdd.channelId), bag.deleted)
+    assertEquals(Set.empty, allOutgoing(chan))
+    assertEquals(Vector(ourAdd), failed)
+  }
+}

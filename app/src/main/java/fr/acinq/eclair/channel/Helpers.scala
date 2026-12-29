@@ -299,14 +299,7 @@ object Helpers {
       val remoteHtlcPubkey = Generators.derivePubKey(cs.remoteParams.htlcBasepoint, remoteCommit.remotePerCommitmentPoint)
       val localHtlcPubkey = Generators.derivePubKey(cs.localParams.keys.htlcKey.publicKey, remoteCommit.remotePerCommitmentPoint)
       val remoteRevocationPubkey = Generators.revocationPubKey(cs.localParams.keys.revocationKey.publicKey, remoteCommit.remotePerCommitmentPoint)
-      val remoteDelayedPaymentPubkey = Generators.derivePubKey(cs.remoteParams.delayedPaymentBasepoint, remoteCommit.remotePerCommitmentPoint)
-
-      // HTLC outputs are found by their position, so these must be the very outputs of their commit tx in the same order: our main output
-      // pays to a static wallet key there, with any other key it could change places with an HTLC output which has the same amount
-      val outputs: CommitmentOutputs =
-        makeCommitTxOutputs(!cs.localParams.isFunder, cs.remoteParams.dustLimit, remoteRevocationPubkey, cs.localParams.toSelfDelay,
-          remoteDelayedPaymentPubkey, cs.localParams.walletStaticPaymentBasepoint, remoteHtlcPubkey, localHtlcPubkey, cs.remoteParams.fundingPubKey,
-          cs.localParams.keys.fundingKey.publicKey, remoteCommit.spec, cs.channelFeatures.commitmentFormat)
+      val outputs = remoteCommitOutputs(cs, remoteCommit)
 
       // Remember we are looking at the remote commitment so IN for them is really OUT for us and vice versa
 
@@ -334,6 +327,58 @@ object Helpers {
           None
       }
     }
+
+    // HTLC outputs are found by their position, so these must be the very outputs of their commit tx in the same order: our main output
+    // pays to a static wallet key there, with any other key it could change places with an HTLC output which has the same amount
+    def remoteCommitOutputs(cs: NormalCommits, remoteCommit: RemoteCommit): CommitmentOutputs = {
+      val remoteHtlcPubkey = Generators.derivePubKey(cs.remoteParams.htlcBasepoint, remoteCommit.remotePerCommitmentPoint)
+      val localHtlcPubkey = Generators.derivePubKey(cs.localParams.keys.htlcKey.publicKey, remoteCommit.remotePerCommitmentPoint)
+      val remoteRevocationPubkey = Generators.revocationPubKey(cs.localParams.keys.revocationKey.publicKey, remoteCommit.remotePerCommitmentPoint)
+      val remoteDelayedPaymentPubkey = Generators.derivePubKey(cs.remoteParams.delayedPaymentBasepoint, remoteCommit.remotePerCommitmentPoint)
+
+      makeCommitTxOutputs(!cs.localParams.isFunder, cs.remoteParams.dustLimit, remoteRevocationPubkey, cs.localParams.toSelfDelay,
+        remoteDelayedPaymentPubkey, cs.localParams.walletStaticPaymentBasepoint, remoteHtlcPubkey, localHtlcPubkey, cs.remoteParams.fundingPubKey,
+        cs.localParams.keys.fundingKey.publicKey, remoteCommit.spec, cs.channelFeatures.commitmentFormat)
+    }
+
+    // HTLCs which we have sent and which have outputs in their commit tx, each one comes with its output: an HTLC which is too small to have an output of its own is not found here
+    // A peer takes such an output with a preimage, whether we have a tx which takes it back or not
+    def outgoingHtlcOutputs(cs: NormalCommits, tx: Transaction): Seq[(UpdateAddHtlc, OutPoint)] = remoteCommitOf(cs, tx).toSeq.flatMap { remoteCommit =>
+      // Remember we are looking at the remote commitment so IN for them is really OUT for us
+      remoteCommitOutputs(cs, remoteCommit).zipWithIndex.collect { case (CommitmentOutputLink(_, _, CommitmentOutput.InHtlc(htlc)), index) => htlc.add -> OutPoint(tx, index) }
+    }
+
+    def remoteCommitOf(cs: NormalCommits, tx: Transaction): Option[RemoteCommit] = {
+      val remoteCommits = cs.remoteCommit +: cs.remoteNextCommitInfo.left.toSeq.map(_.nextRemoteCommit)
+      remoteCommits.find(_.txid == tx.txid)
+    }
+
+    // HTLCs which we have sent and which are still not resolved in their commit tx: nobody has taken their outputs for good and it is not known how these HTLCs end
+    def pendingOutgoingHtlcs(cs: NormalCommits, published: RemoteCommitPublished): Seq[(UpdateAddHtlc, OutPoint)] = outgoingHtlcOutputs(cs, published.commitTx).filterNot {
+      case (add, outPoint) => cs.postCloseOutgoingResolvedIds.contains(add.id) || published.irrevocablySpent.contains(outPoint)
+    }
+
+    // Same as above, but only for outputs which no tx of ours takes back after a timeout
+    def unclaimedOutgoingHtlcs(cs: NormalCommits, published: RemoteCommitPublished): Seq[(UpdateAddHtlc, OutPoint)] = {
+      val claimed = published.claimHtlcTimeoutTxs.flatMap(_.txIn).map(_.outPoint).toSet
+      pendingOutgoingHtlcs(cs, published).filterNot { case (_, outPoint) => claimed contains outPoint }
+    }
+
+    // A tx which takes our HTLC back is not made while its fee is more than that HTLC is worth, so it is made here once fees get lower
+    // Txs which have been made before stay as they are: these may be in a chain already, and another tx for the same output would never confirm
+    def withMissingHtlcTimeoutClaims(cs: NormalCommits, published: RemoteCommitPublished, feeEstimator: FeeEstimator): RemoteCommitPublished = {
+      val unclaimed = unclaimedOutgoingHtlcs(cs, published).map { case (_, outPoint) => outPoint }.toSet
+
+      remoteCommitOf(cs, published.commitTx).filter(_ => unclaimed.nonEmpty).map { remoteCommit =>
+        val timeoutTxs = claimRemoteHtlcOutputs(cs, remoteCommit, published.commitTx, feeEstimator).collect { case timeout: ClaimHtlcTimeoutTx => timeout.tx }
+        published.copy(claimHtlcTimeoutTxs = published.claimHtlcTimeoutTxs ++ timeoutTxs.filter(_.txIn.exists(unclaimed contains _.outPoint)))
+      } getOrElse published
+    }
+
+    // Outputs of our HTLCs which are not worth a fee of a tx which takes them back, and a timeout of these HTLCs was a day of blocks ago
+    // A next node could not hold a payment for that long, so only a peer which does not follow a protocol would take such an output now
+    def abandonedOutgoingHtlcs(cs: NormalCommits, published: RemoteCommitPublished, tip: Long): Seq[(UpdateAddHtlc, OutPoint)] =
+      if (published.isCommitConfirmed) unclaimedOutgoingHtlcs(cs, published).filter { case (add, _) => tip > add.cltvExpiry.underlying + LNParams.blocksPerDay } else Nil
 
     // A preimage which arrives after a force-close changes only the HTLC claims: the claim of our main output can be in the chain already,
     // a new claim with another feerate would have another txid and would never confirm, and confirmed spends stay valid
@@ -606,6 +651,10 @@ object Helpers {
       val commitOutputsSpendableByUs = ourNextStageTxs.flatMap(_.txIn).map(_.outPoint).toSet -- remoteCommitPublished.irrevocablySpent.keys
       remoteCommitPublished.isCommitConfirmed && commitOutputsSpendableByUs.isEmpty
     }
+
+    // An output of our HTLC may have no tx of ours which takes it back, a peer can still take it with a preimage: a channel is not done while such an HTLC is not resolved
+    def isRemoteCommitDone(cs: NormalCommits, remoteCommitPublished: RemoteCommitPublished): Boolean =
+      isRemoteCommitDone(remoteCommitPublished) && pendingOutgoingHtlcs(cs, remoteCommitPublished).isEmpty
 
     def isRevokedCommitDone(revokedCommitPublished: RevokedCommitPublished): Boolean = {
       // If one of the tx inputs has been spent, the tx has already been confirmed or a competing tx has been confirmed
