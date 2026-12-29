@@ -13,6 +13,7 @@ import immortan.utils.uri.Uri
 import immortan.{LNParams, RemoteNodeInfo}
 import scodec.bits.ByteVector
 
+import scala.collection.JavaConverters._
 import scala.util.matching.{Regex, UnanchoredRegex}
 import scala.util.parsing.combinator.RegexParsers
 import scala.util.{Failure, Success, Try}
@@ -101,6 +102,13 @@ object PaymentRequestExt {
     val noUri: Try[Uri] = Failure(new RuntimeException)
     PaymentRequestExt(noUri, pr, pr.toString)
   }
+
+  // Splits come from a link which anyone could have made, what is left to pay is an amount of an invoice minus splits
+  // A split which is not positive, or splits whose sum wraps around, would make a wallet offer to pay more than an invoice asks for
+  def hasSplitIssue(amountOpt: Option[MilliSatoshi], splits: List[MilliSatoshi]): Boolean = amountOpt match {
+    case Some(amount) => splits.exists(_ < 1L.msat) || splits.map(BigInt apply _.toLong).sum + LNParams.minPayment.toLong > amount.toLong
+    case None => splits.nonEmpty
+  }
 }
 
 case class PaymentRequestExt(uri: Try[Uri], pr: Bolt11Invoice, raw: String) {
@@ -108,8 +116,15 @@ case class PaymentRequestExt(uri: Try[Uri], pr: Bolt11Invoice, raw: String) {
   def withNewSplit(anotherPart: MilliSatoshi): String = s"$lightning$raw?splits=" + (anotherPart :: splits).map(_.toLong).mkString(",")
   lazy val extraEdges: Set[GraphStructure.GraphEdge] = RouteCalculation.makeExtraEdges(pr.routingInfo, pr.nodeId)
 
-  val splits: List[MilliSatoshi] = uri.map(_.getQueryParameter("splits").split(',').toList.map(_.toLong) map MilliSatoshi.apply).getOrElse(Nil)
-  val hasSplitIssue: Boolean = pr.amountOpt.exists(splits.sum + LNParams.minPayment > _) || (pr.amountOpt.isEmpty && splits.nonEmpty)
+  // Splits which can not be read are not the same as no splits: others have paid something by then, so a wallet does not offer to pay a whole invoice by such a link
+  // A list of splits which can be read in more than one way is not read at all: it is given once, and each of its parts is a number
+  val splitsTry: Try[List[MilliSatoshi]] = Try(uri.toOption.toList.flatMap(_.getQueryParameters("splits").asScala) match {
+    case Nil => Nil
+    case list :: Nil => list.split(",", -1).toList.map(_.toLong) map MilliSatoshi.apply
+    case _ => throw new RuntimeException("Splits are given more than once")
+  })
+  val splits: List[MilliSatoshi] = splitsTry.getOrElse(Nil)
+  val hasSplitIssue: Boolean = splitsTry.isFailure || PaymentRequestExt.hasSplitIssue(pr.amountOpt, splits)
   val splitLeftover: MilliSatoshi = pr.amountOpt.map(_ - splits.sum).getOrElse(0L.msat)
 
   val descriptionOpt: Option[String] = pr.description.left.toOption.map(trimmed).filter(_.nonEmpty)
