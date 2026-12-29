@@ -16,7 +16,6 @@
 
 package fr.acinq.eclair.blockchain.electrum
 
-import java.util.concurrent.atomic.AtomicLong
 
 import akka.actor.{Actor, ActorLogging, ActorRef, Stash, Terminated}
 import fr.acinq.bitcoin.{BlockHeader, ByteVector32, Satoshi, Script, ScriptFlags, Transaction}
@@ -32,7 +31,7 @@ import scala.collection.immutable.{Queue, SortedMap}
 import scala.util.Try
 
 
-class ElectrumWatcher(blockCount: AtomicLong, client: ActorRef, chainSync: ActorRef, headerDb: HeaderDb) extends Actor with Stash with ActorLogging {
+class ElectrumWatcher(client: ActorRef, chainSync: ActorRef, headerDb: HeaderDb) extends Actor with Stash with ActorLogging {
 
   // Merkle proofs are checked against our headers: recent ones come with chain updates, older ones are in db
   var blockchainOpt: Option[Blockchain] = None
@@ -47,6 +46,13 @@ class ElectrumWatcher(blockCount: AtomicLong, client: ActorRef, chainSync: Actor
     unprovenResponses = Set.empty
   }
 
+  // A height which a server claims may be made up, so confirmations and timelocks are counted on a chain of validated headers
+  // Until chain sync gives us such a chain a height is zero: nothing gets confirmed and no timelock ends
+  def validatedTip(serverTip: BlockHeader): (Int, BlockHeader) = blockchainOpt.flatMap(_.bestchain.lastOption) match {
+    case Some(index) => (index.height, index.header)
+    case None => (0, serverTip)
+  }
+
   context.system.eventStream.subscribe(channel = classOf[Blockchain], subscriber = self)
 
   client ! ElectrumClient.AddStatusListener(self)
@@ -57,31 +63,38 @@ class ElectrumWatcher(blockCount: AtomicLong, client: ActorRef, chainSync: Actor
     case blockchain1: Blockchain => onChain(blockchain1)
     case ElectrumClient.ElectrumReady(_, _, _) =>
       client ! ElectrumClient.HeaderSubscription(self)
-    case ElectrumClient.HeaderSubscriptionResponse(height, header) =>
+    case ElectrumClient.HeaderSubscriptionResponse(_, header) =>
       watches.foreach(self ! _)
       publishQueue.foreach(self ! _)
       getTxQueue.foreach { case (msg, origin) => self.tell(msg, origin) }
-      context become running(height, header, Set(), Map(), block2tx, Queue.empty)
+      val (height, tip) = validatedTip(header)
+      // A timelock may have ended while we were not connected, a tx which waited for that is published now and not on a next block
+      val toPublish = block2tx.filterKeys(_ <= height)
+      toPublish.values.flatten.foreach(publish)
+      context become running(height, tip, Set(), Map(), block2tx -- toPublish.keys, Queue.empty ++ toPublish.values.flatten)
     case watch: Watch => context become disconnected(watches + watch, publishQueue, block2tx, getTxQueue)
     case publish: PublishAsap => context become disconnected(watches, publishQueue :+ publish, block2tx, getTxQueue)
     case getTx: GetTxWithMeta => context become disconnected(watches, publishQueue, block2tx, getTxQueue :+ (getTx, sender))
   }
 
   def running(height: Int, tip: BlockHeader, watches: Set[Watch], scriptHashStatus: Map[ByteVector32, String], block2tx: SortedMap[Long, Seq[Transaction]], sent: Queue[Transaction]): Receive = {
-    case blockchain1: Blockchain => onChain(blockchain1)
-
-    case ElectrumClient.HeaderSubscriptionResponse(_, newtip) if tip == newtip => ()
-
-    case ElectrumClient.HeaderSubscriptionResponse(newheight, newtip) =>
-      log.info(s"new tip: ${newtip.blockId} $height")
-      watches collect {
-        case watch: WatchConfirmed =>
-          val scriptHash = computeScriptHash(watch.publicKeyScript)
-          client ! ElectrumClient.GetScriptHashHistory(scriptHash)
+    case blockchain1: Blockchain =>
+      onChain(blockchain1)
+      val (newheight, newtip) = validatedTip(tip)
+      if (newheight != height || newtip != tip) {
+        log.info(s"new tip: ${newtip.blockId} $newheight")
+        watches collect {
+          case watch: WatchConfirmed =>
+            val scriptHash = computeScriptHash(watch.publicKeyScript)
+            client ! ElectrumClient.GetScriptHashHistory(scriptHash)
+        }
+        val toPublish = block2tx.filterKeys(_ <= newheight)
+        toPublish.values.flatten.foreach(publish)
+        context become running(newheight, newtip, watches, scriptHashStatus, block2tx -- toPublish.keys, sent ++ toPublish.values.flatten)
       }
-      val toPublish = block2tx.filterKeys(_ <= newheight)
-      toPublish.values.flatten.foreach(publish)
-      context become running(newheight, newtip, watches, scriptHashStatus, block2tx -- toPublish.keys, sent ++ toPublish.values.flatten)
+
+    // Chain sync gets the same header, validates it and then gives us a new chain: a new tip is taken from there
+    case _: ElectrumClient.HeaderSubscriptionResponse => ()
 
     case watch: Watch if watches.contains(watch) => ()
 
@@ -182,7 +195,8 @@ class ElectrumWatcher(blockCount: AtomicLong, client: ActorRef, chainSync: Actor
     case ElectrumClient.ServerError(ElectrumClient.GetTransaction(txid, Some(origin: ActorRef)), _) => origin ! GetTxWithMetaResponse(txid, None, tip.time)
 
     case PublishAsap(tx) =>
-      val blockCount = this.blockCount.get()
+      // A timelock is checked with a height of a chain which we have here, since this is a height which ends a wait for a timelock:
+      // a block count which others see is updated on its own, with it a tx could be taken as locked right after its timelock has ended
       val cltvTimeout = Scripts.cltvTimeout(tx)
       val csvTimeouts = Scripts.csvTimeouts(tx)
       if (csvTimeouts.nonEmpty) {
@@ -193,8 +207,8 @@ class ElectrumWatcher(blockCount: AtomicLong, client: ActorRef, chainSync: Actor
           val parentPublicKeyScript = WatchConfirmed.extractPublicKeyScript(tx.txIn.find(_.outPoint.txid == parentTxId).get.witness)
           self ! WatchConfirmed(self, parentTxId, parentPublicKeyScript, minDepth = csvTimeout, BITCOIN_PARENT_TX_CONFIRMED(tx))
         }
-      } else if (cltvTimeout > blockCount) {
-        log.info(s"delaying publication of txid=${tx.txid} until block=$cltvTimeout (curblock=$blockCount)")
+      } else if (cltvTimeout > height) {
+        log.info(s"delaying publication of txid=${tx.txid} until block=$cltvTimeout (curblock=$height)")
         val block2tx1 = block2tx.updated(cltvTimeout, block2tx.getOrElse(cltvTimeout, Seq.empty[Transaction]) :+ tx)
         context become running(height, tip, watches, scriptHashStatus, block2tx1, sent)
       } else {
@@ -204,10 +218,9 @@ class ElectrumWatcher(blockCount: AtomicLong, client: ActorRef, chainSync: Actor
 
     case WatchEventConfirmed(BITCOIN_PARENT_TX_CONFIRMED(tx), _, _) =>
       log.info(s"parent tx of txid=${tx.txid} has been confirmed")
-      val blockCount = this.blockCount.get()
       val cltvTimeout = Scripts.cltvTimeout(tx)
-      if (cltvTimeout > blockCount) {
-        log.info(s"delaying publication of txid=${tx.txid} until block=$cltvTimeout (curblock=$blockCount)")
+      if (cltvTimeout > height) {
+        log.info(s"delaying publication of txid=${tx.txid} until block=$cltvTimeout (curblock=$height)")
         val block2tx1 = block2tx.updated(cltvTimeout, block2tx.getOrElse(cltvTimeout, Seq.empty) :+ tx)
         context become running(height, tip, watches, scriptHashStatus, block2tx1, sent)
       } else {
