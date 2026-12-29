@@ -421,14 +421,23 @@ class ChannelMaster(val payBag: PaymentBag, val chanBag: ChannelBag, val dataBag
 
   // An onion which was fine may not be readable later: it is read with a key of an invoice, and an invoice may be paid, too old or not on this device by then
   // A preimage is all that is needed to fulfill an HTLC, so an HTLC whose onion can not be read is not failed if its preimage is known
+  // And it is not failed while a payment which we relay is with a next node: a preimage may still come from there
   // An onion which is read and is not valid was never fine, so its HTLC was never taken: it is failed as its onion says
-  def finalResolve(resolve: FinalResolution): FinalResolution = resolve match {
+  def finalResolve(resolve: FinalResolution, bag: InFlightPayments): Option[FinalResolution] = resolve match {
     case unreadable: CMD_FAIL_MALFORMED_HTLC => getPreimageMemo.get(unreadable.theirAdd.paymentHash).toOption match {
-      case Some(preimage) => CMD_FULFILL_HTLC(preimage, unreadable.theirAdd)
-      case None => unreadable
+      case None if isRelayedFurther(unreadable.theirAdd, bag) => None
+      case Some(preimage) => CMD_FULFILL_HTLC(preimage, unreadable.theirAdd).asSome
+      case None => unreadable.asSome
     }
 
-    case _ => resolve
+    case _ => resolve.asSome
+  }
+
+  // Anyone can send an HTLC with a payment hash of a payment which we relay, and a peer closes a channel once an HTLC which we keep expires
+  // So an HTLC is kept only if it leaves as many blocks after an HTLC which we have sent as an incoming HTLC of a relayed payment does: it is resolved long before its expiry then
+  def isRelayedFurther(theirAdd: UpdateAddHtlc, bag: InFlightPayments): Boolean = bag.out.exists { case (tag, ourAdds) =>
+    val isEarlyEnough = ourAdds.exists(ourAdd => theirAdd.cltvExpiry.underlying - ourAdd.cltvExpiry.underlying >= LNParams.ourRoutingCltvExpiryDelta.underlying)
+    PaymentTagTlv.TRAMPLOINE_ROUTED == tag.tag && tag.paymentHash == theirAdd.paymentHash && isEarlyEnough
   }
 
   override def notifyResolvers: Unit = {
@@ -444,7 +453,7 @@ class ChannelMaster(val payBag: PaymentBag, val chanBag: ChannelBag, val dataBag
     }
 
     // First, fail invalid and malformed incoming HTLCs right away
-    allIns.foreach { case resolve: FinalResolution => sendTo(finalResolve(resolve), resolve.theirAdd.channelId) case _ => }
+    allIns.foreach { case resolve: FinalResolution => finalResolve(resolve, inFlightsBag).foreach(sendTo(_, resolve.theirAdd.channelId)) case _ => }
     // FSM exists because there were related HTLCs, none may be left now: this change is used by existing FSMs to finalize
     for (incomingFSM <- inProcessors.values) incomingFSM doProcess inFlightsBag
     // Sign all fails and fulfills that could have been sent from FSMs above
