@@ -333,7 +333,7 @@ object WalletApp {
       editor.commit
     }
 
-    val electrumPool = LNParams.loggedActor(Props(classOf[ElectrumClientPool], LNParams.blockCount, LNParams.chainHash, LNParams.ec), "connection-pool")
+    val electrumPool = LNParams.loggedActor(Props(classOf[ElectrumClientPool], LNParams.blockCount, LNParams.blockTip, LNParams.chainHash, LNParams.ec), "connection-pool")
     val sync = LNParams.loggedActor(Props(classOf[ElectrumChainSync], electrumPool, params.headerDb, LNParams.chainHash), "chain-sync")
     val watcher = LNParams.loggedActor(Props(new ElectrumWatcher(electrumPool, sync, params.headerDb)), "channel-watcher")
     val catcher = LNParams.loggedActor(Props(new WalletEventsCatcher), "events-catcher")
@@ -373,7 +373,10 @@ object WalletApp {
 
     // Guaranteed to fire (and update chainWallets) first
     LNParams.chainWallets.catcher ! new WalletEventsListener {
-      override def onChainTipKnown(event: CurrentBlockCount): Unit = LNParams.cm.initConnect
+      override def onChainTipKnown(event: CurrentBlockCount): Unit = {
+        LNParams.cm.initConnect
+        LNParams.cm.onChainTipKnown
+      }
 
       override def onWalletReady(event: WalletReady): Unit = LNParams.synchronized {
         // Wallet is already persisted so our only job at this point is to update runtime

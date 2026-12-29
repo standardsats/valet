@@ -50,6 +50,8 @@ case class IncomingAborted(failure: Option[FailureMessage] = None, fullTag: Full
 class IncomingPaymentReceiver(val fullTag: FullPaymentTag, cm: ChannelMaster) extends IncomingPaymentProcessor {
   private val paymentInfoOpt = cm.payBag.getPaymentInfo(fullTag.paymentHash).toOption
   override def becomeShutDown: Unit = become(null, SHUTDOWN)
+  // User has accepted a payment which is held
+  private var isReleased = false
 
   require(fullTag.tag == PaymentTagTlv.FINAL_INCOMING)
   delayedCMDWorker.replaceWork(CMDTimeout)
@@ -77,11 +79,13 @@ class IncomingPaymentReceiver(val fullTag: FullPaymentTag, cm: ChannelMaster) ex
         case Some(info) => info.description.toSelfPreimage match {
           case _ if info.isIncoming && PaymentStatus.SUCCEEDED == info.status => becomeRevealed(info.preimage, info.description.queryText, adds) // Already revealed, but not finalized
           case Some(selfPreimage) if !info.isIncoming && PaymentStatus.SUCCEEDED == info.status => becomeRevealed(selfPreimage, info.description.queryText, adds) // Already revealed, but not finalized
+          case _ if !LNParams.isChainTipFresh => // Chain tip is not known yet or is too old, so an HTLC may be about to expire and there is no way to tell: wait for a tip or a timeout
           case _ if adds.exists(_.add.cltvExpiry.underlying < LNParams.blockCount.get + LNParams.cltvRejectThreshold) => becomeAborted(IncomingAborted(None, fullTag), adds) // Not enough time to react if stalls
 
           case _ if info.isIncoming && info.prExt.isEnough(lastAmountIn) => info.description.holdPeriodSec match {
             case None => becomeRevealed(info.preimage, info.description.queryText, adds)
             case Some(holdPeriodSeconds) if !isHolding => hold(holdPeriodSeconds)
+            case _ if isReleased => becomeRevealed(info.preimage, info.description.queryText, adds) // User has accepted a held payment
             case _ => // Do nothing, await for timeout or user action
           }
 
@@ -104,11 +108,8 @@ class IncomingPaymentReceiver(val fullTag: FullPaymentTag, cm: ChannelMaster) ex
       cm.notifyResolvers
 
     case (CMDReleaseHold, null, RECEIVING) =>
-      paymentInfoOpt.filter(_ => isHolding) match {
-        case Some(info) => becomeRevealed(info.preimage, info.description.queryText, adds = Nil)
-        case None => becomeAborted(IncomingAborted(PaymentTimeout.asSome, fullTag), adds = Nil)
-      }
-
+      // A preimage is not revealed right here: a chain tip may be too old or an HTLC may be about to expire by now, so a payment is looked at once again as one which has just come
+      if (isHolding) isReleased = true else becomeAborted(IncomingAborted(PaymentTimeout.asSome, fullTag), adds = Nil)
       // Actually request adds
       cm.notifyResolvers
 
@@ -250,6 +251,7 @@ class TrampolinePaymentRelayer(val fullTag: FullPaymentTag, cm: ChannelMaster) e
 
       cm.getPreimageMemo.get(fullTag.paymentHash) match {
         case Success(preimage) => becomeFinalRevealed(preimage, ins)
+        case _ if outs.isEmpty && collectedEnough(ins) && !LNParams.isChainTipFresh => // Chain tip is not known yet or is too old, so HTLCs may have expired already and there is no way to tell: wait for a tip or a timeout
         case _ if outs.isEmpty && collectedEnough(ins) => becomeSendingOrAborted(ins) // We have collected enough incoming parts: start sending
         case _ if outs.nonEmpty && collectedEnough(ins) => become(TrampolineStopping(retry = true, fullTag), SENDING) // Probably a restart: fail and retry afterwards
         case _ if outs.nonEmpty => become(TrampolineStopping(retry = false, fullTag), SENDING) // Have not collected enough incoming, yet have outgoing: fail without retry

@@ -1,6 +1,6 @@
 package immortan
 
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.{AtomicLong, AtomicReference}
 
 import akka.actor.{ActorRef, ActorSystem, PoisonPill, Props}
 import akka.util.Timeout
@@ -83,6 +83,19 @@ object LNParams {
   var trampoline: TrampolineOn = TrampolineOn(minPayment, Long.MaxValue.msat, feeProportionalMillionths = 1000L, exponent = 0.0, logExponent = 0.0, minRoutingCltvExpiryDelta)
 
   val blockCount: AtomicLong = new AtomicLong(0L)
+
+  // A height and a time of a header which is a tip of a validated chain, a time is in seconds
+  val blockTip: AtomicReference[(Long, Long)] = new AtomicReference(0L -> 0L)
+
+  // A block count is only as good as a tip which it comes from: a wallet may be cut off its chain for many hours while it still talks to peers
+  // On mainnet a block comes every ten minutes on average, so a tip which is this old means that a number of blocks are missing here
+  val maxChainTipAgeSeconds: Long = 3600L * 6
+
+  // A tip and a block count are set one after another, and a block count never gets lower: a time of a tip says nothing about a block count which is not its height
+  def isChainTipFresh: Boolean = {
+    val (tipHeight, tipTime) = blockTip.get
+    blockCount.get > 0L && (!isMainnet || tipHeight == blockCount.get && System.currentTimeMillis / 1000L - tipTime <= maxChainTipAgeSeconds)
+  }
 
   def isOperational: Boolean =
     null != chainHash && null != secret && null != chainWallets && connectionProvider != null &&

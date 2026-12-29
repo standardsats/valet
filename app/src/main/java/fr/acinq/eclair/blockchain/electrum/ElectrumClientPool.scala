@@ -2,7 +2,7 @@ package fr.acinq.eclair.blockchain.electrum
 
 import java.io.InputStream
 import java.net.InetSocketAddress
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.{AtomicLong, AtomicReference}
 
 import akka.actor.{Actor, ActorRef, FSM, OneForOneStrategy, Props, SupervisorStrategy, Terminated}
 import fr.acinq.bitcoin.{Block, BlockHeader, ByteVector32}
@@ -18,7 +18,7 @@ import scala.concurrent.duration._
 import scala.util.Random
 
 
-class ElectrumClientPool(blockCount: AtomicLong, chainHash: ByteVector32)(implicit val ec: ExecutionContext) extends Actor with FSM[State, Data] {
+class ElectrumClientPool(blockCount: AtomicLong, blockTip: AtomicReference[(Long, Long)], chainHash: ByteVector32)(implicit val ec: ExecutionContext) extends Actor with FSM[State, Data] {
   val serverAddresses: Set[ElectrumServerAddress] = loadFromChainHash(chainHash)
   val addresses = collection.mutable.Map.empty[ActorRef, InetSocketAddress]
   val statusListeners = collection.mutable.HashSet.empty[ActorRef]
@@ -111,6 +111,8 @@ class ElectrumClientPool(blockCount: AtomicLong, chainHash: ByteVector32)(implic
       stay
 
     case Event(blockchain: Blockchain, _) =>
+      // A tip is set first: its time tells how much a block count which comes next can be relied on, and one who gets an event of a block count may read both
+      blockchain.bestchain.lastOption.foreach(tip => blockTip set Tuple2(tip.height.toLong, tip.header.time))
       updateBlockCount(blockchain.height)
       stay
   }

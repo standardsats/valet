@@ -24,6 +24,7 @@ import rx.lang.scala.Subject
 
 import scala.collection.concurrent.TrieMap
 import scala.collection.mutable
+import scala.concurrent.Future
 import scala.concurrent.duration._
 import scala.util.Try
 
@@ -440,6 +441,10 @@ class ChannelMaster(val payBag: PaymentBag, val chanBag: ChannelBag, val dataBag
     opm process inFlightsBag
     next(stateUpdateStream)
   }
+
+  // A payment which waits for a fresh chain tip is looked at again once a new tip comes: a channel may be offline or have nothing to say by then
+  // This is done in a thread of channels, as anything which changes a payment
+  def onChainTipKnown: Unit = Future(notifyResolvers)(Channel.channelContext)
 
   // Mainly to prolong FSM timeouts once another add is seen (but not yet committed)
   override def addReceived(add: UpdateAddHtlcExt): Unit = initResolveMemo.getUnchecked(add) match {
