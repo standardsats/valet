@@ -585,7 +585,7 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
         // An output in local/remote/revoked commit was spent, add it to irrevocably spent once confirmed
         LNParams.chainWallets.watcher ! WatchConfirmed(receiver, tx, event = BITCOIN_TX_CONFIRMED(tx), minDepth = 1L)
         // Peer might have just used a preimage on chain to claim our timeout HTLCs UTXO: consider a payment sent then
-        val remoteFulfills = Closing.extractPreimages(closing.commitments.localCommit, tx).map(RemoteFulfill.tupled)
+        val remoteFulfills = Closing.extractPreimages(closing.commitments, tx).map(RemoteFulfill.tupled)
         val settledOutgoingHtlcIds = remoteFulfills.map(_.ourAdd.id)
 
         val rev1 = closing.revokedCommitPublished.map { revokedCommit =>

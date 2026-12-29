@@ -77,7 +77,9 @@ case class NormalCommits(channelFlags: Byte, channelId: ByteVector32, channelFea
   }
 
   lazy val allOutgoing: Set[UpdateAddHtlc] = {
-    val allOutgoingAdds = localCommit.spec.outgoingAdds ++ localChanges.adds
+    // An HTLC which a peer has failed is gone from our commit tx first, but it is still in their commit tx until they revoke it
+    // They can publish that tx and take an HTLC with a preimage, so an HTLC is neither failed nor safe to send once again until then
+    val allOutgoingAdds = localCommit.spec.outgoingAdds ++ remoteCommit.spec.incomingAdds ++ localChanges.adds
     allOutgoingAdds.filterNot(add => postCloseOutgoingResolvedIds contains add.id)
   }
 
