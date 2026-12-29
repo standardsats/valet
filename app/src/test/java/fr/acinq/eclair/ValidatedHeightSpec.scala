@@ -11,7 +11,7 @@ import org.junit.Test
 import scodec.bits._
 
 import java.net.InetSocketAddress
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.{AtomicLong, AtomicReference}
 import java.util.concurrent.{LinkedBlockingQueue, TimeUnit}
 import scala.concurrent.duration._
 
@@ -59,14 +59,14 @@ class ValidatedHeightSpec {
 
   @Test
   def blockCountIsHeightOfValidatedChain: Unit = withSystem { system =>
-    val (blockCount, server, listener, counts) = (new AtomicLong(0L), new Inbox(system), new Inbox(system), new Inbox(system))
+    val (blockCount, blockTip, server, listener, counts) = (new AtomicLong(0L), new AtomicReference(0L -> 0L), new Inbox(system), new Inbox(system), new Inbox(system))
     system.eventStream.subscribe(counts.ref, classOf[CurrentBlockCount])
 
     val savedServers = ElectrumClientPool.loadFromChainHash
     ElectrumClientPool.loadFromChainHash = _ => Set.empty
 
     try {
-      val pool = system.actorOf(Props(new ElectrumClientPool(blockCount, regtestHash)(system.dispatcher) { addresses += Tuple2(server.ref, address) }))
+      val pool = system.actorOf(Props(new ElectrumClientPool(blockCount, blockTip, regtestHash)(system.dispatcher) { addresses += Tuple2(server.ref, address) }))
       // A server claims a height which is far above its chain of headers, it becomes a master server
       pool.tell(ElectrumReady(900000, header2, address), server.ref)
       assertEquals(HeaderSubscription(pool), server.next())
@@ -81,6 +81,8 @@ class ValidatedHeightSpec {
       system.eventStream.publish(chain(header1, header2))
       assertEquals(CurrentBlockCount(2L), counts.next())
       assertEquals(2L, blockCount.get)
+      // A tip of that chain is known too, its time tells how old a block count is
+      assertEquals(2L -> header2.time, blockTip.get)
     } finally {
       ElectrumClientPool.loadFromChainHash = savedServers
     }
