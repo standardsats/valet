@@ -328,12 +328,14 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
         events addRejectedLocally reason
 
 
-      case (norm: DATA_NORMAL, cmd: CMD_FULFILL_HTLC, OPEN)
+      case (norm: DATA_NORMAL, cmd: CMD_FULFILL_HTLC, OPEN | SLEEPING)
         // CMD_SIGN will be sent from ChannelMaster strictly after outgoing FSM sends this command
         if norm.commitments.latestReducedRemoteSpec.findOutgoingHtlcById(cmd.theirAdd.id).isDefined =>
         val (commits1, ourFulfillMsg) = norm.commitments.sendFulfill(cmd)
-        BECOME(norm.copy(commitments = commits1), OPEN)
-        SEND(ourFulfillMsg)
+        // A peer gets a preimage here and may disconnect instead of signing, so our fulfill is stored first and is kept until it is signed
+        // A preimage may also be revealed elsewhere while this channel is offline: our fulfill is stored then too, and is sent on reconnect
+        if (SLEEPING == state) StoreBecomeSend(norm.copy(commitments = commits1), SLEEPING)
+        else StoreBecomeSend(norm.copy(commitments = commits1), OPEN, ourFulfillMsg)
 
 
       case (norm: DATA_NORMAL, cmd: CMD_FAIL_HTLC, OPEN)
@@ -551,7 +553,8 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
             }
 
             BECOME(data1 = norm, state1 = OPEN)
-            SEND(sendQueue ++ norm.localShutdown:_*)
+            // A peer forgets our updates which we have not signed before a disconnect, so those which we still have are sent again
+            SEND(sendQueue ++ norm.commitments.localChanges.proposed ++ norm.localShutdown:_*)
             events.notifyResolvers
         }
 
@@ -700,11 +703,13 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
     newFeerate(LNParams.feeRates.info, norm.commitments.localCommit.spec, threshold)
 
   private def maybeRevertUnsignedOutgoing(data1: HasNormalCommitments) = {
-    val hadProposed = data1.commitments.remoteChanges.proposed.nonEmpty || data1.commitments.localChanges.proposed.nonEmpty
+    // Our fulfills are not reverted: a peer may know their preimages already, so we need them to take HTLCs on chain if a peer does not sign
+    val (localFulfills, localRevertible) = data1.commitments.localChanges.proposed.partition { case _: UpdateFulfillHtlc => true case _ => false }
+    val hadProposed = data1.commitments.remoteChanges.proposed.nonEmpty || localRevertible.nonEmpty
     val remoteProposed = data1.commitments.remoteChanges.proposed.collect { case updateAddHtlc: UpdateAddHtlc => updateAddHtlc }
-    val localProposed = data1.commitments.localChanges.proposed.collect { case updateAddHtlc: UpdateAddHtlc => updateAddHtlc }
+    val localProposed = localRevertible.collect { case updateAddHtlc: UpdateAddHtlc => updateAddHtlc }
 
-    val commitsNoChanges = data1.commitments.modifyAll(_.remoteChanges.proposed, _.localChanges.proposed).setTo(Nil)
+    val commitsNoChanges = data1.commitments.modify(_.remoteChanges.proposed).setTo(Nil).modify(_.localChanges.proposed).setTo(localFulfills)
     val commitsNoRemoteUpdates = commitsNoChanges.modify(_.remoteNextHtlcId).using(_ - remoteProposed.size)
     val commits = commitsNoRemoteUpdates.modify(_.localNextHtlcId).using(_ - localProposed.size)
     (data1 withNewCommits commits, localProposed, hadProposed)
