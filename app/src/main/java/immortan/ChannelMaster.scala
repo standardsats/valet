@@ -419,6 +419,18 @@ class ChannelMaster(val payBag: PaymentBag, val chanBag: ChannelBag, val dataBag
   // this means it's safe to retry amounts from these failed payments, there will be no cross-signed duplicates
   override def addRejectedRemotely(reason: RemoteReject): Unit = opm process reason
 
+  // An onion which was fine may not be readable later: it is read with a key of an invoice, and an invoice may be paid, too old or not on this device by then
+  // A preimage is all that is needed to fulfill an HTLC, so an HTLC whose onion can not be read is not failed if its preimage is known
+  // An onion which is read and is not valid was never fine, so its HTLC was never taken: it is failed as its onion says
+  def finalResolve(resolve: FinalResolution): FinalResolution = resolve match {
+    case unreadable: CMD_FAIL_MALFORMED_HTLC => getPreimageMemo.get(unreadable.theirAdd.paymentHash).toOption match {
+      case Some(preimage) => CMD_FULFILL_HTLC(preimage, unreadable.theirAdd)
+      case None => unreadable
+    }
+
+    case _ => resolve
+  }
+
   override def notifyResolvers: Unit = {
     // Used to notify FSMs that we have cross-signed incoming HTLCs which FSMs may somehow act upon
     val allIns = all.values.flatMap(Channel.chanAndCommitsOpt).flatMap(_.commits.crossSignedIncoming).map(initResolveMemo.get)
@@ -432,7 +444,7 @@ class ChannelMaster(val payBag: PaymentBag, val chanBag: ChannelBag, val dataBag
     }
 
     // First, fail invalid and malformed incoming HTLCs right away
-    allIns.foreach { case finalResolve: FinalResolution => sendTo(finalResolve, finalResolve.theirAdd.channelId) case _ => }
+    allIns.foreach { case resolve: FinalResolution => sendTo(finalResolve(resolve), resolve.theirAdd.channelId) case _ => }
     // FSM exists because there were related HTLCs, none may be left now: this change is used by existing FSMs to finalize
     for (incomingFSM <- inProcessors.values) incomingFSM doProcess inFlightsBag
     // Sign all fails and fulfills that could have been sent from FSMs above
