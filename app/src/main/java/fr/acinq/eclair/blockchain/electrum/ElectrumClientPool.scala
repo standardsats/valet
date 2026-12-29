@@ -28,6 +28,10 @@ class ElectrumClientPool(blockCount: AtomicLong, chainHash: ByteVector32)(implic
     case _ => SupervisorStrategy.stop
   }
 
+  // A height which a server claims is never taken as a block count: any server could set it to any value with a single message
+  // Chain sync publishes a chain once its headers are validated, so a block count is a height of that chain
+  context.system.eventStream.subscribe(channel = classOf[Blockchain], subscriber = self)
+
   startWith(Disconnected, DisconnectedData)
 
   when(Disconnected) {
@@ -105,6 +109,10 @@ class ElectrumClientPool(blockCount: AtomicLong, chainHash: ByteVector32)(implic
     case Event(ElectrumClient.ElectrumDisconnected, _) =>
       // Ignored, we rely on Terminated messages to detect disconnections
       stay
+
+    case Event(blockchain: Blockchain, _) =>
+      updateBlockCount(blockchain.height)
+      stay
   }
 
   onTransition {
@@ -117,8 +125,6 @@ class ElectrumClientPool(blockCount: AtomicLong, chainHash: ByteVector32)(implic
 
   private def handleHeader(connection: ActorRef, height: Int, tip: BlockHeader, data: Option[ConnectedData] = None) = {
     val remoteAddress = addresses(connection)
-    // we update our block count even if it doesn't come from our current master
-    updateBlockCount(height)
     data match {
       case None =>
         // as soon as we have a connection to an electrum server, we select it as master
@@ -150,8 +156,9 @@ class ElectrumClientPool(blockCount: AtomicLong, chainHash: ByteVector32)(implic
     // when synchronizing we don't want to advertise previous blocks
     if (this.blockCount.get() < blockCount) {
       log.debug("current blockchain height={}", blockCount)
-      context.system.eventStream.publish(CurrentBlockCount(blockCount))
+      // A block count is set first: one who gets an event may read it right away
       this.blockCount.set(blockCount)
+      context.system.eventStream.publish(CurrentBlockCount(blockCount))
     }
   }
 }
