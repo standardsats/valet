@@ -452,14 +452,19 @@ object Helpers {
 
     type OurAddAndPreimage = (UpdateAddHtlc, ByteVector32)
 
-    def extractPreimages(localCommit: LocalCommit, tx: Transaction): Set[OurAddAndPreimage] = {
+    def extractPreimages(cs: NormalCommits, tx: Transaction): Set[OurAddAndPreimage] = {
       val claimHtlcSuccess = tx.txIn.map(_.witness).collect(Scripts.extractPreimageFromClaimHtlcSuccess)
       val htlcSuccess = tx.txIn.map(_.witness).collect(Scripts.extractPreimageFromHtlcSuccess)
       val paymentPreimages = (htlcSuccess ++ claimHtlcSuccess).toSet
 
+      // Our commit tx is not the only one which has our HTLCs: an HTLC which a peer has failed is still in their commit tx until they revoke it,
+      // and an HTLC which only we have signed is in their next commit tx only, a peer can publish any of these and take an HTLC with a preimage
+      val nextRemoteAdds = cs.remoteNextCommitInfo.left.toSeq.flatMap(_.nextRemoteCommit.spec.incomingAdds)
+      val outgoingAdds = cs.localCommit.spec.outgoingAdds ++ cs.remoteCommit.spec.incomingAdds ++ nextRemoteAdds
+
       for {
         preimage <- paymentPreimages
-        OutgoingHtlc(add) <- localCommit.spec.htlcs
+        add <- outgoingAdds
         if add.paymentHash == sha256(preimage)
       } yield (add, preimage)
     }
@@ -507,21 +512,23 @@ object Helpers {
         // their commit got confirmed
         nextRemoteCommit_opt match {
           case Some(nextRemoteCommit) =>
-            // we had signed a new commitment but they committed the previous one
-            nextRemoteCommit.spec.incomingAdds -- localCommit.spec.outgoingAdds
+            // we had signed a new commitment but they committed the previous one: an htlc which is in a new commitment only will never reach the chain
+            // an htlc which they have failed after we had signed is not in our commitment, but it is in the one which got confirmed, so it is not overridden
+            nextRemoteCommit.spec.incomingAdds -- remoteCommit.spec.incomingAdds
           case None =>
             // their last commitment got confirmed, so no htlcs will be overridden, they will timeout or be fulfilled on chain
             Set.empty
         }
       } else if (nextRemoteCommit_opt.map(_.txid).contains(tx.txid)) {
-        // their last commitment got confirmed, so no htlcs will be overridden, they will timeout or be fulfilled on chain
-        Set.empty
+        // their last commitment got confirmed, so htlcs which it has will timeout or be fulfilled on chain
+        // an htlc which is in their previous commitment only was settled by them while that commitment was not revoked: it will never reach the chain now
+        remoteCommit.spec.incomingAdds -- nextRemoteCommit_opt.get.spec.incomingAdds
       } else if (d.revokedCommitPublished.map(_.commitTx.txid).contains(tx.txid)) {
         // a revoked commitment got confirmed: we will claim its outputs, but we also need to fail htlcs that are pending in the latest commitment:
         //  - outgoing htlcs that are in the local commitment but not in remote/nextRemote have already been fulfilled/failed so we don't care about them
         //  - outgoing htlcs that are in the remote/nextRemote commitment may not really be overridden, but since we are going to claim their output as a
         //    punishment we will never get the preimage and may as well consider them failed in the context of relaying htlcs
-        nextRemoteCommit_opt.getOrElse(remoteCommit).spec.incomingAdds
+        remoteCommit.spec.incomingAdds ++ nextRemoteCommit_opt.toSeq.flatMap(_.spec.incomingAdds)
       } else {
         Set.empty
       }
