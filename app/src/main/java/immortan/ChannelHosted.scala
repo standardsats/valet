@@ -1,7 +1,7 @@
 package immortan
 
 import com.softwaremill.quicklens._
-import fr.acinq.bitcoin.{ByteVector64, SatoshiLong}
+import fr.acinq.bitcoin.{ByteVector64, Crypto, SatoshiLong}
 import fr.acinq.eclair._
 import fr.acinq.eclair.blockchain.CurrentBlockCount
 import fr.acinq.eclair.blockchain.fee.FeeratePerKw
@@ -109,21 +109,27 @@ abstract class ChannelHosted extends Channel { me =>
       }
 
       if (sentExpired.nonEmpty) {
-        val checker = new PreimageCheck {
-          override def onComplete(hash2preimage: HashToPreimage): Unit = {
-            val settledOutgoingHtlcIds: Iterable[Long] = sentExpired.values.flatten.map(_.id)
-            val (fulfilled, failed) = sentExpired.values.flatten.partition(add => hash2preimage contains add.paymentHash)
-            localSuspend(hc.modify(_.postErrorOutgoingResolvedIds).using(_ ++ settledOutgoingHtlcIds), ERR_HOSTED_TIMED_OUT_OUTGOING_HTLC)
-            for (add <- fulfilled) events fulfillReceived RemoteFulfill(theirPreimage = hash2preimage(add.paymentHash), ourAdd = add)
-            for (add <- failed) events addRejectedLocally InPrincipleNotSendable(localAdd = add)
-            // There will be no state update
-            events.notifyResolvers
-          }
-        }
-
         // Our peer might have published a preimage on chain instead of directly sending it to us
         // if it turns out that preimage is not present on chain at this point we can safely fail an HTLC
-        checker process PreimageCheck.CMDStart(sentExpired.keySet, LNParams.syncParams.phcSyncNodes)
+        expiredCheck(sentExpired.values.flatten.toSet) process PreimageCheck.CMDStart(sentExpired.keySet, LNParams.syncParams.phcSyncNodes)
+      }
+
+
+    case (hc: HostedCommits, HC_CMD_EXPIRED_CHECKED(sentExpired, foundPreimages), OPEN | SLEEPING) =>
+      // A host may have sent a fulfill while a check was running: its HTLC is still here until a new state is signed, and it is not a failed one
+      val sentPreimages = hc.nextRemoteUpdates.collect { case fulfill: UpdateFulfillHtlc => Crypto.sha256(fulfill.paymentPreimage) -> fulfill.paymentPreimage }
+      val hash2preimage = foundPreimages ++ sentPreimages
+      // An HTLC may have been resolved while a check was running, and a result of a check may come twice
+      val (fulfilled, failed) = sentExpired.filter(hc.allOutgoing.contains).partition(add => hash2preimage contains add.paymentHash)
+      val hc1 = hc.modify(_.postErrorOutgoingResolvedIds).using(_ ++ fulfilled.map(_.id) ++ failed.map(_.id))
+
+      if (hc1 != hc) {
+        // A preimage is stored before a channel forgets its HTLC: an app may be stopped right after a channel is stored
+        for (add <- fulfilled) events fulfillReceived RemoteFulfill(theirPreimage = hash2preimage(add.paymentHash), ourAdd = add)
+        if (hc1.localError.isEmpty) localSuspend(hc1, ERR_HOSTED_TIMED_OUT_OUTGOING_HTLC) else StoreBecomeSend(hc1, state)
+        for (add <- failed) events addRejectedLocally InPrincipleNotSendable(localAdd = add)
+        // There will be no state update
+        events.notifyResolvers
       }
 
 
@@ -139,8 +145,9 @@ abstract class ChannelHosted extends Channel { me =>
 
     case (hc: HostedCommits, msg: UpdateFulfillHtlc, OPEN | SLEEPING) if hc.error.isEmpty =>
       val remoteFulfill = hc.makeRemoteFulfill(msg)
-      BECOME(hc.addRemoteProposal(msg), state)
+      // A preimage is stored here, a fulfill is not taken if that fails
       events fulfillReceived remoteFulfill
+      BECOME(hc.addRemoteProposal(msg), state)
 
 
     case (hc: HostedCommits, msg: UpdateFulfillHtlc, OPEN | SLEEPING) if hc.error.isDefined =>
@@ -148,8 +155,8 @@ abstract class ChannelHosted extends Channel { me =>
       val hc1 = hc.modify(_.postErrorOutgoingResolvedIds).using(_ + msg.id)
       // This will throw if HTLC has already been settled post-error
       val remoteFulfill = hc.makeRemoteFulfill(msg)
-      BECOME(hc1.addRemoteProposal(msg), state)
       events fulfillReceived remoteFulfill
+      BECOME(hc1.addRemoteProposal(msg), state)
       // There will be no state update
       events.notifyResolvers
 
@@ -307,6 +314,12 @@ abstract class ChannelHosted extends Channel { me =>
 
   def rejectOverriddenOutgoingAdds(hc: HostedCommits, hc1: HostedCommits): Unit =
     for (add <- hc.allOutgoing -- hc1.allOutgoing) events addRejectedLocally InPrincipleNotSendable(add)
+
+  // A result of a check comes in another thread a while later: it is handed over to a thread of channels, where a channel is taken as it is by then
+  // A check has a process method of its own, so a channel is named here: a result which goes to a check itself is dropped there
+  def expiredCheck(sentExpired: Set[UpdateAddHtlc]): PreimageCheck = new PreimageCheck {
+    override def onComplete(hash2preimage: HashToPreimage): Unit = me process HC_CMD_EXPIRED_CHECKED(sentExpired, hash2preimage)
+  }
 
   def localSuspend(hc: HostedCommits, errCode: String): Unit = {
     val localError = Fail(data = ByteVector.fromValidHex(errCode), channelId = hc.channelId)

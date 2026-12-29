@@ -366,7 +366,7 @@ trait PaymentBag {
 
   def updDescription(description: PaymentDescription, paymentHash: ByteVector32)
   def updOkIncoming(receivedAmount: MilliSatoshi, paymentHash: ByteVector32)
-  def updOkOutgoing(fulfill: RemoteFulfill, fee: MilliSatoshi)
+  def updOkOutgoing(paymentHash: ByteVector32, preimage: ByteVector32, fee: MilliSatoshi)
   def updAbortedOutgoing(paymentHash: ByteVector32)
 
   def listRecentRelays(limit: Int): RichCursor

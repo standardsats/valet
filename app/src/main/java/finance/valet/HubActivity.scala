@@ -386,10 +386,16 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
     }
   }
 
-  def retryPayment(feeReserve: MilliSatoshi, info: PaymentInfo): Unit = new HasTypicalChainFee {
-    private val cmd = LNParams.cm.makeSendCmd(info.prExt, LNParams.cm.all.values.toList, feeReserve, info.sent).modify(_.split.totalSum).setTo(info.sent)
-    replaceOutgoingPayment(ext = info.prExt, description = info.description, action = info.action, sentAmount = cmd.split.myPart, seenAt = info.seenAt)
-    LNParams.cm.localSend(cmd)
+  def retryPayment(feeReserve: MilliSatoshi, info: PaymentInfo): Unit = LNParams.cm.checkIfSendable(info.paymentHash) match {
+    // A payment which is shown as failed may be a paid one: its preimage is stored first, and an app may be stopped before a payment is marked as sent
+    case Some(PaymentInfo.NOT_SENDABLE_SUCCESS) => snack(contentWindow, getString(error_ln_send_done_already).html, dialog_ok, _.dismiss)
+    case Some(_) => snack(contentWindow, getString(error_ln_send_in_flight).html, dialog_ok, _.dismiss)
+
+    case None => new HasTypicalChainFee {
+      private val cmd = LNParams.cm.makeSendCmd(info.prExt, LNParams.cm.all.values.toList, feeReserve, info.sent).modify(_.split.totalSum).setTo(info.sent)
+      replaceOutgoingPayment(ext = info.prExt, description = info.description, action = info.action, sentAmount = cmd.split.myPart, seenAt = info.seenAt)
+      LNParams.cm.localSend(cmd)
+    }
   }
 
   class PaymentLineViewHolder(itemView: View) extends RecyclerView.ViewHolder(itemView) { self =>

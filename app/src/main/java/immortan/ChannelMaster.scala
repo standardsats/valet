@@ -105,7 +105,7 @@ class ChannelMaster(val payBag: PaymentBag, val chanBag: ChannelBag, val dataBag
         payBag.getPaymentInfo(fulfill.ourAdd.paymentHash).filter(_.status != PaymentStatus.SUCCEEDED).foreach { paymentInfo =>
           // Persist payment metadata if this is ACTUALLY the first preimage (otherwise payment would be marked as successful)
           payBag.addSearchablePayment(paymentInfo.description.queryText, fulfill.ourAdd.paymentHash)
-          payBag.updOkOutgoing(fulfill, data.usedFee)
+          payBag.updOkOutgoing(fulfill.ourAdd.paymentHash, fulfill.theirPreimage, data.usedFee)
 
           if (data.inFlightParts.nonEmpty) {
             // Sender FSM won't have in-flight parts after restart
@@ -248,10 +248,18 @@ class ChannelMaster(val payBag: PaymentBag, val chanBag: ChannelBag, val dataBag
   }
 
   // Marks as failed those payments which did not make it into channels before an app has been restarted
+  // A payment whose preimage is stored is marked as sent: an app was stopped once a channel has resolved its HTLC and before that payment was told, a fee which it has paid is not known any more
   def markAsFailed(paymentInfos: Iterable[PaymentInfo], inFlightOutgoing: Map[FullPaymentTag, OutgoingAdds] = Map.empty): Unit = paymentInfos
-    .collect { case outgoingPayInfo if !outgoingPayInfo.isIncoming && outgoingPayInfo.status == PaymentStatus.PENDING => outgoingPayInfo.fullTag }
-    .collect { case fullTag if fullTag.tag == PaymentTagTlv.LOCALLY_SENT && !inFlightOutgoing.contains(fullTag) => fullTag.paymentHash }
-    .foreach(payBag.updAbortedOutgoing)
+    .filter(outgoingPayInfo => !outgoingPayInfo.isIncoming && outgoingPayInfo.status == PaymentStatus.PENDING)
+    .filter(info => info.fullTag.tag == PaymentTagTlv.LOCALLY_SENT && !inFlightOutgoing.contains(info.fullTag))
+    .foreach { info =>
+      getPreimageMemo.get(info.paymentHash).toOption match {
+        case None => payBag.updAbortedOutgoing(info.paymentHash)
+        case Some(preimage) =>
+          payBag.addSearchablePayment(info.description.queryText, info.paymentHash)
+          payBag.updOkOutgoing(info.paymentHash, preimage, info.fee)
+      }
+    }
 
   def allInChannelOutgoing: Map[FullPaymentTag, OutgoingAdds] = all.values.flatMap(Channel.chanAndCommitsOpt).flatMap(_.commits.allOutgoing).groupBy(_.fullTag)
 
@@ -409,7 +417,13 @@ class ChannelMaster(val payBag: PaymentBag, val chanBag: ChannelBag, val dataBag
 
   // Used to notify about an existance of preimage BEFORE new state is committed in origin channel
   // should always be followed by real or simulated state update to let incoming FSMs finalize properly
-  override def fulfillReceived(fulfill: RemoteFulfill): Unit = opm process fulfill
+  override def fulfillReceived(fulfill: RemoteFulfill): Unit = {
+    // A payment is told about a preimage in a task which is run later, and a channel may store a state which has no HTLC of this preimage before that
+    // So a preimage is stored right here: it is a proof of a payment which we send and the only way to get funds back for a payment which we relay
+    payBag.setPreimage(fulfill.ourAdd.paymentHash, fulfill.theirPreimage)
+    getPreimageMemo.invalidate(fulfill.ourAdd.paymentHash)
+    opm process fulfill
+  }
 
   // Used to notify about outgoing adds which can not be committed, or not committed any more
   // also contains invariants which instruct outgoing FSM to abort a payment right away
@@ -452,6 +466,8 @@ class ChannelMaster(val payBag: PaymentBag, val chanBag: ChannelBag, val dataBag
       case fullTag if PaymentTagTlv.LOCALLY_SENT == fullTag.tag => opm process CreateSenderFSM(localPaymentListeners, fullTag)
     }
 
+    // A preimage is stored before a payment is told about it, and an app may be stopped in between: a peer does not send its fulfill once again then, so a payment is told here
+    for (ourAdd <- inFlightsBag.out.values.flatten; preimage <- getPreimageMemo.get(ourAdd.paymentHash).toOption) opm process RemoteFulfill(ourAdd, preimage)
     // First, fail invalid and malformed incoming HTLCs right away
     allIns.foreach { case resolve: FinalResolution => finalResolve(resolve, inFlightsBag).foreach(sendTo(_, resolve.theirAdd.channelId)) case _ => }
     // FSM exists because there were related HTLCs, none may be left now: this change is used by existing FSMs to finalize

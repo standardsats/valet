@@ -387,8 +387,9 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
       case (norm: DATA_NORMAL, msg: UpdateFulfillHtlc, OPEN) =>
         val (commits1, ourAdd) = norm.commitments.receiveFulfill(msg)
         val fulfill = RemoteFulfill(ourAdd, msg.paymentPreimage)
-        BECOME(norm.copy(commitments = commits1), OPEN)
+        // A preimage is stored here: if that fails, a channel does not take this fulfill, so its HTLC stays in place and is never signed off without a preimage
         events fulfillReceived fulfill
+        BECOME(norm.copy(commitments = commits1), OPEN)
 
 
       case (norm: DATA_NORMAL, msg: UpdateFailHtlc, OPEN) =>
@@ -599,8 +600,9 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
 
         // Proceed as if we have normally received preimages off chain, mark related outgoing HTLCs as settled
         val closing1 = closing.modify(_.commitments.postCloseOutgoingResolvedIds).using(_ ++ settledOutgoingHtlcIds)
-        StoreBecomeSend(closing1.copy(revokedCommitPublished = rev1), CLOSING)
+        // An HTLC which is settled is not followed any more, so its preimage is stored before that: an app may be stopped right after a channel is stored
         remoteFulfills foreach events.fulfillReceived
+        StoreBecomeSend(closing1.copy(revokedCommitPublished = rev1), CLOSING)
         // There will be no state update
         events.notifyResolvers
 
