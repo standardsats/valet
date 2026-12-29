@@ -580,9 +580,10 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
 
         val rev1 = closing.revokedCommitPublished.map { revokedCommit =>
           // This might be further spend of success/timeout UTXO from an old revoked state which peer has published previously
-          val (txOpt, rev1) = Closing.claimRevokedHtlcTxOutputs(closing.commitments, revokedCommit, tx, LNParams.feeRates.info.onChainFeeConf.feeEstimator)
-          for (claimTx <- txOpt) LNParams.chainWallets.watcher ! WatchSpent(receiver, tx, claimTx.txIn.filter(_.outPoint.txid == tx.txid).head.outPoint.index.toInt, BITCOIN_OUTPUT_SPENT)
-          for (claimTx <- txOpt) LNParams.chainWallets.watcher ! PublishAsap(claimTx)
+          val (claimTxs, rev1) = Closing.claimRevokedHtlcTxOutputs(closing.commitments, revokedCommit, tx, LNParams.feeRates.info.onChainFeeConf.feeEstimator)
+          // A penalty tx may have been made before an app was started once again: it is not among new ones then, and an output which it takes is watched all the same
+          for (index <- Closing.punishedOutputs(rev1, tx)) LNParams.chainWallets.watcher ! WatchSpent(receiver, tx, index, BITCOIN_OUTPUT_SPENT)
+          for (claimTx <- claimTxs) LNParams.chainWallets.watcher ! PublishAsap(claimTx)
           rev1
         }
 

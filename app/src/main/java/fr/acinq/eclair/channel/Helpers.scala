@@ -405,40 +405,46 @@ object Helpers {
       }
     }
 
-    def claimRevokedHtlcTxOutputs(cs: NormalCommits, revokedCommitPublished: RevokedCommitPublished, htlcTx: Transaction, feeEstimator: FeeEstimator): (Option[Transaction], RevokedCommitPublished) = {
+    def claimRevokedHtlcTxOutputs(cs: NormalCommits, revokedCommitPublished: RevokedCommitPublished, htlcTx: Transaction, feeEstimator: FeeEstimator): (List[Transaction], RevokedCommitPublished) = {
       val isHtlc = !(revokedCommitPublished.claimMainOutputTx ++ revokedCommitPublished.mainPenaltyTx ++ revokedCommitPublished.htlcPenaltyTxs).map(_.txid).toSet.contains(htlcTx.txid)
       val isSpenFromRevoke = htlcTx.txIn.map(_.outPoint.txid).contains(revokedCommitPublished.commitTx.txid)
+      // This is called once for each HTLC output which a tx spends and each time an app is started: an output which has a penalty tx is not punished again
+      val punished = revokedCommitPublished.claimHtlcDelayedPenaltyTxs.flatMap(_.txIn).map(_.outPoint).toSet
 
       if (isHtlc && isSpenFromRevoke) {
         val obscuredTxNumber = decodeTxNumber(revokedCommitPublished.commitTx.txIn.head.sequence, revokedCommitPublished.commitTx.lockTime)
         val txNumber = obscuredCommitTxNumber(obscuredTxNumber, !cs.localParams.isFunder, cs.remoteParams.paymentBasepoint, cs.localParams.walletStaticPaymentBasepoint)
 
-        val infoOpt = cs.remotePerCommitmentSecrets.getHash(0xFFFFFFFFFFFFL - txNumber).map(PrivateKey.apply).flatMap { remotePerCommitmentSecret =>
+        val penaltyTxs = cs.remotePerCommitmentSecrets.getHash(0xFFFFFFFFFFFFL - txNumber).map(PrivateKey.apply).toList.flatMap { remotePerCommitmentSecret =>
           val remoteRevocationPubkey = Generators.revocationPubKey(cs.localParams.keys.revocationKey.publicKey, remotePerCommitmentSecret.publicKey)
           val remoteDelayedPaymentPubkey = Generators.derivePubKey(cs.remoteParams.delayedPaymentBasepoint, remotePerCommitmentSecret.publicKey)
 
           val finalScriptPubKey = cs.localParams.defaultFinalScriptPubKey
           val feeratePerKwPenalty = feeEstimator.getFeeratePerKw(target = 2)
 
-          generateTx {
-            val claimToSig = cs.localParams.keys.sign(_: ClaimHtlcDelayedOutputPenaltyTx, cs.localParams.keys.revocationKey.privateKey, remotePerCommitmentSecret, TxOwner.Local, cs.channelFeatures.commitmentFormat)
-            val tx1 = Transactions.makeClaimHtlcDelayedOutputPenaltyTx(htlcTx, cs.localParams.dustLimit, remoteRevocationPubkey, cs.localParams.toSelfDelay, remoteDelayedPaymentPubkey, finalScriptPubKey, feeratePerKwPenalty)
+          val claimToSig = cs.localParams.keys.sign(_: ClaimHtlcDelayedOutputPenaltyTx, cs.localParams.keys.revocationKey.privateKey, remotePerCommitmentSecret, TxOwner.Local, cs.channelFeatures.commitmentFormat)
+          // With anchors they can spend many HTLC outputs of a revoked commit with one tx, each of its outputs is taken with its own penalty tx
+          val txs1 = Transactions.makeClaimHtlcDelayedOutputPenaltyTxs(htlcTx, cs.localParams.dustLimit, remoteRevocationPubkey, cs.localParams.toSelfDelay, remoteDelayedPaymentPubkey, finalScriptPubKey, feeratePerKwPenalty)
 
-            tx1.right.map { htlcDelayedPenalty =>
-              val signedTx = Transactions.addSigs(revocationSig = claimToSig(htlcDelayedPenalty), claimHtlcDelayedPenalty = htlcDelayedPenalty)
-              Transaction.correctlySpends(signedTx.tx, inputs = Seq(htlcTx), ScriptFlags.STANDARD_SCRIPT_VERIFY_FLAGS)
-              signedTx
+          txs1.toList.filterNot(_.right.exists(punished contains _.input.outPoint)).flatMap { tx1 =>
+            generateTx {
+              tx1.right.map { htlcDelayedPenalty =>
+                val signedTx = Transactions.addSigs(revocationSig = claimToSig(htlcDelayedPenalty), claimHtlcDelayedPenalty = htlcDelayedPenalty)
+                Transaction.correctlySpends(signedTx.tx, inputs = Seq(htlcTx), ScriptFlags.STANDARD_SCRIPT_VERIFY_FLAGS)
+                signedTx
+              }
             }
           }
-        }
+        }.map(_.tx)
 
-        infoOpt.map { penaltyInfo =>
-          val claimHtlcDelayedPenaltyTxs1 = revokedCommitPublished.claimHtlcDelayedPenaltyTxs :+ penaltyInfo.tx
-          val revokedCommitPublished1 = revokedCommitPublished.copy(claimHtlcDelayedPenaltyTxs = claimHtlcDelayedPenaltyTxs1)
-          Tuple2(penaltyInfo.tx.asSome, revokedCommitPublished1)
-        } getOrElse Tuple2(None, revokedCommitPublished)
-      } else Tuple2(None, revokedCommitPublished)
+        val claimHtlcDelayedPenaltyTxs1 = revokedCommitPublished.claimHtlcDelayedPenaltyTxs ++ penaltyTxs
+        Tuple2(penaltyTxs, revokedCommitPublished.copy(claimHtlcDelayedPenaltyTxs = claimHtlcDelayedPenaltyTxs1))
+      } else Tuple2(Nil, revokedCommitPublished)
     }
+
+    // Outputs of their HTLC tx which our penalty txs take: each one is watched until it is known who has taken it
+    def punishedOutputs(revokedCommitPublished: RevokedCommitPublished, htlcTx: Transaction): List[Int] =
+      revokedCommitPublished.claimHtlcDelayedPenaltyTxs.flatMap(_.txIn).map(_.outPoint).filter(_.txid == htlcTx.txid).map(_.index.toInt).distinct
 
     type OurAddAndPreimage = (UpdateAddHtlc, ByteVector32)
 
