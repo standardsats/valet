@@ -3,13 +3,14 @@ package immortan
 import fr.acinq.bitcoin.Crypto.PublicKey
 import fr.acinq.bitcoin.{ByteVector32, Crypto}
 import fr.acinq.eclair._
+import fr.acinq.eclair.blockchain.WatchEventSpent
 import fr.acinq.eclair.channel._
 import fr.acinq.eclair.crypto.Sphinx.PacketAndSecrets
 import fr.acinq.eclair.payment.OutgoingPaymentPacket
 import fr.acinq.eclair.router.Router.NodeHop
 import fr.acinq.eclair.transactions.{DirectedHtlc, IncomingHtlc, OutgoingHtlc, RemoteFulfill}
 import fr.acinq.eclair.wire._
-import immortan.Channel.SLEEPING
+import immortan.Channel.{CLOSING, OPEN, SLEEPING}
 import immortan.crypto.Tools.none
 import org.junit.Assert.assertEquals
 import org.junit.Test
@@ -18,7 +19,8 @@ import scodec.bits.ByteVector
 import scala.util.Try
 
 class KnownPreimageSpec {
-  val harness = new RevealedPreimageSpec
+  val unrevoked = new UnrevokedHtlcSpec
+  val harness: RevealedPreimageSpec = unrevoked.harness
   val fixture: RemoteCommitClaimSpec = harness.fixture
 
   val (preimage, invoiceSecret, relaySecret) = (harness.preimage1, ByteVector32(ByteVector.fill(32)(9)), ByteVector32(ByteVector.fill(32)(8)))
@@ -26,20 +28,30 @@ class KnownPreimageSpec {
   val (amountIn, expiryIn, amountOut, expiryOut) = (MilliSatoshi(50000000L), CltvExpiry(500000L), MilliSatoshi(49000000L), CltvExpiry(499000L))
   val paymentHash: ByteVector32 = Crypto.sha256(preimage)
 
-  // This is what a payment database of a wallet has: secrets of invoices which wait for a payment, and preimages
-  var (pendingSecrets, preimages) = (List.empty[ByteVector32], Map.empty[ByteVector32, ByteVector32])
+  // This is what a payment database of a wallet has: secrets of invoices which wait for a payment, preimages, payments, and hashes of payments which were marked as sent
+  var (pendingSecrets, preimages, infos, sent) = (List.empty[ByteVector32], Map.empty[ByteVector32, ByteVector32], Map.empty[ByteVector32, PaymentInfo], Vector.empty[ByteVector32])
+  // Hashes of payments which were marked as failed
+  var aborted = Vector.empty[ByteVector32]
 
   val payBag: PaymentBag = new MemoryPaymentBag {
     override def listPendingSecrets: Iterable[ByteVector32] = pendingSecrets
     override def getPreimage(hash: ByteVector32): Try[ByteVector32] = Try(preimages apply hash)
+    override def getPaymentInfo(hash: ByteVector32): Try[PaymentInfo] = Try(infos apply hash)
     override def setPreimage(hash: ByteVector32, preimage: ByteVector32): Unit = preimages += hash -> preimage
+    override def updOkOutgoing(paymentHash: ByteVector32, preimage: ByteVector32, fee: MilliSatoshi): Unit = sent :+= paymentHash
+    override def updAbortedOutgoing(paymentHash: ByteVector32): Unit = aborted :+= paymentHash
   }
 
-  // Keys of a wallet are used to read onions and tags of HTLCs
+  // Keys of a wallet are used to read onions and tags of HTLCs, a watcher of a chain gets what a closed channel asks it for
   def withWallet[T](work: => T): T = {
-    val (secret0, seed) = (LNParams.secret, fixture.key(50).value)
+    val (secret0, chainWallets0, seed) = (LNParams.secret, LNParams.chainWallets, fixture.key(50).value)
+    LNParams.chainWallets = WalletExt(wallets = Nil, catcher = null, sync = null, pool = null, watcher = LNParams.system.deadLetters, params = null)
     LNParams.secret = WalletSecret(LightningNodeKeys.makeFromSeed(seed.toArray), mnemonic = Nil, seed)
-    try work finally LNParams.secret = secret0
+
+    try work finally {
+      LNParams.chainWallets = chainWallets0
+      LNParams.secret = secret0
+    }
   }
 
   // An invoice has a node key of its own when a wallet has many channels or hides its node id: this key is made from a secret of an invoice
@@ -70,11 +82,11 @@ class KnownPreimageSpec {
     command.incompleteAdd.copy(channelId = fixture.channelId)
   }
 
-  // Commitments which have given HTLCs in commit txs of both sides
-  def commitsWith(theirAdds: Set[UpdateAddHtlc], ourAdds: Set[UpdateAddHtlc]): NormalCommits = {
+  // Commitments which have given HTLCs in commit txs of both sides, or in their commit tx only
+  def commitsWith(theirAdds: Set[UpdateAddHtlc], ourAdds: Set[UpdateAddHtlc], ourAddsInTheirTxOnly: Set[UpdateAddHtlc] = Set.empty): NormalCommits = {
     val commits = harness.commitsOf(harness.ourParams, harness.theirParams, localBalance = MilliSatoshi(400000000L), remoteBalance = MilliSatoshi(600000000L))
     val ourHtlcs: Set[DirectedHtlc] = theirAdds.map(add => IncomingHtlc(add): DirectedHtlc) ++ ourAdds.map(OutgoingHtlc)
-    val theirHtlcs: Set[DirectedHtlc] = theirAdds.map(add => OutgoingHtlc(add): DirectedHtlc) ++ ourAdds.map(IncomingHtlc)
+    val theirHtlcs: Set[DirectedHtlc] = theirAdds.map(add => OutgoingHtlc(add): DirectedHtlc) ++ (ourAdds ++ ourAddsInTheirTxOnly).map(IncomingHtlc)
     commits.copy(localCommit = commits.localCommit.copy(spec = commits.localCommit.spec.copy(htlcs = ourHtlcs)), remoteCommit = commits.remoteCommit.copy(spec = commits.remoteCommit.spec.copy(htlcs = theirHtlcs)))
   }
 
@@ -195,5 +207,104 @@ class KnownPreimageSpec {
     // This is not a payment to an invoice of ours, or an invoice is too old: nothing was revealed, so nothing is lost
     val master = startedMaster(commitsWith(Set(paymentAdd), ourAdds = Set.empty))
     assertEquals(Vector(classOf[CMD_FAIL_MALFORMED_HTLC]), notified(master)(master.notifyResolvers).map(_.getClass))
+  }
+
+  @Test
+  def preimageIsStoredBeforePaymentIsTold: Unit = withWallet {
+    val (master, ourAdd) = (startedMaster(), fixture.add(0L, amountOut, preimage))
+    // A payment is told about a preimage in a task which is run later, a channel may store a state which has no HTLC of that preimage before this task
+    val storedAtOnce = harness.inChannel { master fulfillReceived RemoteFulfill(ourAdd, preimage); preimages.get(paymentHash) }
+    assertEquals(Some(preimage), storedAtOnce)
+  }
+
+  @Test
+  def preimageFromChainIsStoredBeforeHtlcIsResolved: Unit = withWallet {
+    // They take our HTLC on chain with a preimage
+    val (_, theirSuccessTx, _, _) = unrevoked.theyFailAndDoNotRevoke
+    var stored = Vector.empty[(Set[Long], Option[ByteVector32])]
+    val master = startedMaster()
+
+    val chan = new ChannelNormal(master.chanBag) {
+      def SEND(messages: LightningMessage*): Unit = none
+      // This is what is on a disk once a channel is stored: ids of HTLCs which are resolved and a preimage
+      def STORE(data1: PersistentChannelData): PersistentChannelData = {
+        stored :+= (data1.asInstanceOf[DATA_CLOSING].commitments.postCloseOutgoingResolvedIds, preimages get paymentHash)
+        data1
+      }
+
+      listeners = Set(master)
+    }
+
+    harness.inChannel {
+      chan.become(DATA_CLOSING(unrevoked.ours, waitingSince = 0L), CLOSING)
+      chan process WatchEventSpent(BITCOIN_OUTPUT_SPENT, theirSuccessTx)
+    }
+
+    // An HTLC which is resolved is not followed after a restart, so its preimage must be there by then
+    assertEquals(Vector(Set(unrevoked.ourAdd.id) -> Some(preimage)), harness.inChannel(stored))
+    // A payment whose preimage is there can not be sent once again, even if it was not marked as sent
+    assertEquals(Some(PaymentInfo.NOT_SENDABLE_SUCCESS), startedMaster().checkIfSendable(paymentHash))
+  }
+
+  // A payment which we send, it is not complete yet
+  def pendingPayment: PaymentInfo =
+    PaymentInfo(prString = new String, preimage = ByteVector32.Zeroes, PaymentStatus.PENDING, seenAt = 1L, updatedAt = 1L, PaymentDescription(split = None, label = None, semanticOrder = None, invoiceText = "invoice"),
+      PaymentInfo.NO_ACTION, paymentHash, ChannelMaster.NO_SECRET, received = MilliSatoshi(0L), sent = amountOut, fee = MilliSatoshi(0L), balanceSnapshot = MilliSatoshi(0L), fiatRatesString = "{}", chainFee = MilliSatoshi(0L), incoming = 0L)
+
+  @Test
+  def paymentIsToldAboutPreimageAfterRestart: Unit = withWallet {
+    val ourAdd = fixture.add(0L, amountOut, preimage)
+    infos += paymentHash -> pendingPayment
+
+    // A peer fulfills our HTLC and signs that, a preimage is stored, and an app is stopped before a payment is told: our commit tx has no HTLC and their commit tx still has it
+    // A peer does not send a fulfill which we have got once again, so a payment which was not told about it would never be marked as sent
+    preimages += paymentHash -> preimage
+
+    val master = startedMaster(commitsWith(Set.empty, ourAdds = Set.empty, ourAddsInTheirTxOnly = Set(ourAdd)))
+    notified(master)(master.notifyResolvers)
+    assertEquals(Vector(paymentHash), sent)
+  }
+
+  @Test
+  def paidPaymentIsNotMarkedAsFailedAfterRestart: Unit = withWallet {
+    infos += paymentHash -> pendingPayment
+    val master = startedMaster()
+
+    // A payment which has no HTLC in channels after a restart did not make it there, it is failed
+    master.markAsFailed(infos.values, master.allInChannelOutgoing)
+    assertEquals(Vector(paymentHash), aborted)
+    assertEquals(Vector.empty, sent)
+    aborted = Vector.empty
+
+    // They take our HTLC on chain with a preimage, a channel stores a preimage and marks an HTLC as resolved, and an app is stopped before a payment is told: no HTLC is left for it after a restart
+    preimages += paymentHash -> preimage
+    val master1 = startedMaster()
+
+    master1.markAsFailed(infos.values, master1.allInChannelOutgoing)
+    assertEquals(Vector(paymentHash), sent)
+    assertEquals(Vector.empty, aborted)
+  }
+
+  @Test
+  def fulfillIsNotTakenWhenItsPreimageIsNotStored: Unit = withWallet {
+    unrevoked.weOfferAndBothSign
+
+    val chan = new ChannelNormal(new MemoryChannelBag) {
+      def SEND(messages: LightningMessage*): Unit = none
+      def STORE(data1: PersistentChannelData): PersistentChannelData = data1
+      // A preimage can not be stored: no space is left on a device
+      listeners = Set apply new ChannelListener { override def fulfillReceived(fulfill: RemoteFulfill): Unit = throw new RuntimeException("No space left") }
+    }
+
+    harness.inChannel {
+      chan.become(DATA_NORMAL(unrevoked.ours, shortChannelId = 1L), OPEN)
+      chan process UpdateFulfillHtlc(unrevoked.ourAdd.channelId, unrevoked.ourAdd.id, preimage)
+    }
+
+    val commits = harness.inChannel(chan.data.asInstanceOf[DATA_NORMAL].commitments)
+
+    // A channel which has taken a fulfill signs a commit tx which has no HTLC once a peer asks for it, and a preimage would be nowhere by then
+    assertEquals(Nil, commits.remoteChanges.proposed)
+    assertEquals(Set(unrevoked.ourAdd), commits.allOutgoing)
   }
 }

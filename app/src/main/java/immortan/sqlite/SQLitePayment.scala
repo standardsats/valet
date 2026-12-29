@@ -5,7 +5,6 @@ import java.lang.{Integer => JInt, Long => JLong}
 import fr.acinq.bitcoin.ByteVector32
 import fr.acinq.eclair._
 import fr.acinq.eclair.payment.Bolt11Invoice
-import fr.acinq.eclair.transactions.RemoteFulfill
 import fr.acinq.eclair.wire.FullPaymentTag
 import immortan._
 import immortan.crypto.Tools.Fiat2Btc
@@ -55,8 +54,8 @@ class SQLitePayment(db: DBInterface, preimageDb: DBInterface) extends PaymentBag
     updateDescriptionSqlPQ.close
   }
 
-  def updOkOutgoing(fulfill: RemoteFulfill, fee: MilliSatoshi): Unit = {
-    db.change(PaymentTable.updOkOutgoingSql, fulfill.theirPreimage.toHex, fee.toLong: JLong, System.currentTimeMillis: JLong /* UPDATED */, fulfill.ourAdd.paymentHash.toHex)
+  def updOkOutgoing(paymentHash: ByteVector32, preimage: ByteVector32, fee: MilliSatoshi): Unit = {
+    db.change(PaymentTable.updOkOutgoingSql, preimage.toHex, fee.toLong: JLong, System.currentTimeMillis: JLong /* UPDATED */, paymentHash.toHex)
     ChannelMaster.next(ChannelMaster.paymentDbStream)
   }
 

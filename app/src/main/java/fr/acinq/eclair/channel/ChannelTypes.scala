@@ -93,6 +93,8 @@ case class CMD_HOSTED_STATE_OVERRIDE(so: StateOverride) extends Command
 case class CMD_HOSTED_QUERY_RATE() extends Command
 case class HC_CMD_RESIZE(delta: Satoshi) extends Command
 case class HC_CMD_MARGIN(newCapacity: Satoshi, newRate: MilliSatoshi) extends Command
+// HTLCs which we have sent in a hosted channel and which have timed out, with preimages which were found for them elsewhere
+case class HC_CMD_EXPIRED_CHECKED(sentExpired: Set[UpdateAddHtlc], preimages: Map[ByteVector32, ByteVector32]) extends Command
 case object CMD_SOCKET_OFFLINE extends Command
 case object CMD_SOCKET_ONLINE extends Command
 case object CMD_CHECK_FEERATE extends Command

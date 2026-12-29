@@ -6,7 +6,6 @@ import fr.acinq.bitcoin.ByteVector32
 import fr.acinq.eclair._
 import fr.acinq.eclair.channel.{CMD_FULFILL_HTLC, ReasonableLocal}
 import fr.acinq.eclair.payment.IncomingPaymentPacket
-import fr.acinq.eclair.transactions.RemoteFulfill
 import fr.acinq.eclair.wire._
 import immortan.crypto.Tools._
 import immortan.fsm._
@@ -32,7 +31,7 @@ class MemoryPaymentBag extends PaymentBag {
   def replaceOutgoingPayment(prex: PaymentRequestExt, description: PaymentDescription, action: Option[PaymentAction], finalAmount: MilliSatoshi, balanceSnap: MilliSatoshi, fiatRateSnap: Fiat2Btc, chainFee: MilliSatoshi, seenAt: Long): Unit = none
   def replaceIncomingPayment(prex: PaymentRequestExt, preimage: ByteVector32, description: PaymentDescription, balanceSnap: MilliSatoshi, fiatRateSnap: Fiat2Btc): Unit = none
   def updDescription(description: PaymentDescription, paymentHash: ByteVector32): Unit = none
-  def updOkOutgoing(fulfill: RemoteFulfill, fee: MilliSatoshi): Unit = none
+  def updOkOutgoing(paymentHash: ByteVector32, preimage: ByteVector32, fee: MilliSatoshi): Unit = none
   def updAbortedOutgoing(paymentHash: ByteVector32): Unit = none
   def removePaymentInfo(paymentHash: ByteVector32): Unit = none
   def searchPayments(rawSearchQuery: String): RichCursor = null
