@@ -121,6 +121,8 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
       // OPENING PHASE: FUNDEE FLOW
 
       case (null, init: INPUT_INIT_FUNDEE, -1) =>
+        // A channel of a type which we do not take is declined right away, before anything is accepted
+        Helpers.validateChannelType(init.theirOpen.temporaryChannelId, init.theirOpen.channelType_opt, init.channelFeatures)
         val ChannelKeys(_, _, fundingKey, revocationKey, _, delayedPaymentKey, htlcKey) = init.localParams.keys
         // Echo back the funder's channel type (BOLT 2: fundee MUST set channel_type to the same value
         // as in open_channel, so the funder's validateParamsFunder check doesn't reject our accept_channel).

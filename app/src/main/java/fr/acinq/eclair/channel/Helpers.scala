@@ -22,17 +22,21 @@ import scala.util.Try
 
 
 object Helpers {
-  def validateParamsFundee(open: OpenChannel, commits: NormalCommits): Unit = {
-    (open.channelType_opt, commits.channelFeatures.channelType_opt) match {
+  // A channel type which they ask for must be the one which we have picked: we pick none for a type which we do not take
+  def validateChannelType(temporaryChannelId: ByteVector32, proposed_opt: Option[ChannelType], channelFeatures: ChannelFeatures): Unit =
+    (proposed_opt, channelFeatures.channelType_opt) match {
       case (None, None) => ()
       case (Some(proposed: SupportedChannelType), Some(local))
         if proposed == local =>
         ()
       case (Some(proposed), _) =>
-        throw InvalidChannelType(open.temporaryChannelId, proposed)
+        throw InvalidChannelType(temporaryChannelId, proposed)
       case _ =>
-        throw MissingChannelType(open.temporaryChannelId)
+        throw MissingChannelType(temporaryChannelId)
     }
+
+  def validateParamsFundee(open: OpenChannel, commits: NormalCommits): Unit = {
+    validateChannelType(open.temporaryChannelId, open.channelType_opt, commits.channelFeatures)
 
     val reserveToFundingRatio = open.channelReserveSatoshis.toLong.toDouble / Math.max(open.fundingSatoshis.toLong, 1L)
     if (reserveToFundingRatio > LNParams.maxReserveToFundingRatio) throw ChannelReserveTooHigh(open.temporaryChannelId, reserveToFundingRatio, LNParams.maxReserveToFundingRatio)

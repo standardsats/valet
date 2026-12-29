@@ -105,7 +105,9 @@ object LNParams {
       (ShutdownAnySegwit, FeatureSupport.Optional),
       (StaticRemoteKey, FeatureSupport.Optional),
       (AnchorOutputs, FeatureSupport.Optional),
-      (AnchorOutputsZeroFeeHtlcTx, FeatureSupport.Optional),
+      // AnchorOutputsZeroFeeHtlcTx is not offered: HTLC txs of such a channel have no fee, they need more inputs to get into a mempool
+      // and we can not add them yet, so after our force-close we could not get our HTLCs; a channel which has this type keeps working,
+      // unless its peer has this feature as a required one: such a peer does not let us connect while it is not offered
       (ChannelType, FeatureSupport.Optional),
       (ScidAlias, FeatureSupport.Optional),
       (DataLossProtect, FeatureSupport.Optional),
