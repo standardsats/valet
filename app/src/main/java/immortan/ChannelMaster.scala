@@ -185,7 +185,8 @@ class ChannelMaster(val payBag: PaymentBag, val chanBag: ChannelBag, val dataBag
 
   override def onMessage(worker: CommsTower.Worker, message: LightningMessage): Unit = message match {
     case msg: ChannelUpdate => allFromNode(worker.info.nodeId).foreach(_.chan process msg)
-    case msg: HasChannelId => sendTo(msg, msg.channelId)
+    // An id of a channel is not a secret: a channel only gets messages of its own peer, another peer could close or freeze it otherwise
+    case msg: HasChannelId => allFromNode(worker.info.nodeId).filter(_.commits.channelId == msg.channelId).foreach(_.chan process msg)
     case _ => // Do nothing
   }
 
