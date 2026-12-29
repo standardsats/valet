@@ -185,21 +185,37 @@ abstract class StateMachine[T] { me =>
   }
 
   def doProcess(change: Any): Unit
+  // A timer ticks in a thread of its own, a machine which does all its work in another thread handles each tick there
+  def processTick(tick: => Unit): Unit = tick
   var TOTAL_INTERVAL_SECONDS: Long = 60
   var secondsLeft: Long = _
+  // A timer which runs now has this number, it is changed each time a timer is stopped: a tick has a number of its timer and then its own number
+  type TimerTick = (Long, Long)
+  var timerNumber: Long = 0L
   var state: Int = -1
   var data: T = _
 
-  lazy val delayedCMDWorker: ThrottledWork[String, Long] =
-    new ThrottledWork[String, Long] {
-      def work(cmd: String): Observable[Long] =
+  lazy val delayedCMDWorker: ThrottledWork[String, TimerTick] =
+    new ThrottledWork[String, TimerTick] {
+      def work(cmd: String): Observable[TimerTick] = {
+        val number = timerNumber
         Observable.interval(1.second).doOnSubscribe {
           secondsLeft = TOTAL_INTERVAL_SECONDS
-        }
+        }.map(number -> _)
+      }
 
-      def process(cmd: String, tickUpdateInterval: Long): Unit = {
-        secondsLeft = TOTAL_INTERVAL_SECONDS - (tickUpdateInterval + 1)
-        if (secondsLeft <= 0L) runAnd(unsubscribeCurrentWork)(me doProcess cmd)
+      def process(cmd: String, tick: TimerTick): Unit = processTick {
+        val (number, tickUpdateInterval) = tick
+        // A tick may wait in a queue of a thread of its machine: it is skipped if its timer was stopped or started once again by then
+        if (number == timerNumber) {
+          secondsLeft = TOTAL_INTERVAL_SECONDS - (tickUpdateInterval + 1)
+          if (secondsLeft <= 0L) runAnd(unsubscribeCurrentWork)(me doProcess cmd)
+        }
+      }
+
+      override def unsubscribeCurrentWork: Unit = {
+        timerNumber += 1
+        super.unsubscribeCurrentWork
       }
     }
 }

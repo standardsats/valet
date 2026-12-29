@@ -412,7 +412,8 @@ object WalletApp {
     // Get channels and still active FSMs up and running
     LNParams.cm.all = Channel.load(Set(LNParams.cm), chanBag)
     // This inital notification will create all in/routed/out FSMs
-    LNParams.cm.notifyResolvers
+    // It is run in a thread of channels as anything else which changes a payment: channels which are loaded may be at work there already
+    scala.concurrent.Future(LNParams.cm.notifyResolvers)(Channel.channelContext)
 
     Rx.repeat(Rx.ioQueue.delay(1.second), Rx.incHour, 1 to Int.MaxValue).foreach { _ =>
       // We need this in case if in/out HTLC is pending for a long time and app is still open
