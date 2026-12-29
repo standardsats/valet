@@ -282,6 +282,13 @@ object Helpers {
     }
 
     def claimRemoteCommitTxOutputs(cs: NormalCommits, remoteCommit: RemoteCommit, tx: Transaction, feeEstimator: FeeEstimator): RemoteCommitPublished = {
+      val htlcTxes = claimRemoteHtlcOutputs(cs, remoteCommit, tx, feeEstimator)
+      val successTxs = htlcTxes.collect { case success: ClaimHtlcSuccessTx => success.tx }
+      val timeoutTxs = htlcTxes.collect { case timeout: ClaimHtlcTimeoutTx => timeout.tx }
+      RemoteCommitPublished(tx, claimRemoteMainOutput(cs, tx, feeEstimator), successTxs, timeoutTxs)
+    }
+
+    def claimRemoteHtlcOutputs(cs: NormalCommits, remoteCommit: RemoteCommit, tx: Transaction, feeEstimator: FeeEstimator): List[TransactionWithInputInfo] = {
       val remoteCommitTx = NormalCommits.makeRemoteTxs(cs.channelFeatures, remoteCommit.index, cs.localParams, cs.remoteParams, cs.commitInput, remoteCommit.remotePerCommitmentPoint, remoteCommit.spec)._1
       require(remoteCommitTx.tx.txid == tx.txid, "txid mismatch, cannot recompute the current remote commit tx")
 
@@ -289,11 +296,12 @@ object Helpers {
       val localHtlcPubkey = Generators.derivePubKey(cs.localParams.keys.htlcKey.publicKey, remoteCommit.remotePerCommitmentPoint)
       val remoteRevocationPubkey = Generators.revocationPubKey(cs.localParams.keys.revocationKey.publicKey, remoteCommit.remotePerCommitmentPoint)
       val remoteDelayedPaymentPubkey = Generators.derivePubKey(cs.remoteParams.delayedPaymentBasepoint, remoteCommit.remotePerCommitmentPoint)
-      val localPaymentPubkey = Generators.derivePubKey(cs.localParams.keys.paymentKey.publicKey, remoteCommit.remotePerCommitmentPoint)
 
+      // HTLC outputs are found by their position, so these must be the very outputs of their commit tx in the same order: our main output
+      // pays to a static wallet key there, with any other key it could change places with an HTLC output which has the same amount
       val outputs: CommitmentOutputs =
         makeCommitTxOutputs(!cs.localParams.isFunder, cs.remoteParams.dustLimit, remoteRevocationPubkey, cs.localParams.toSelfDelay,
-          remoteDelayedPaymentPubkey, localPaymentPubkey, remoteHtlcPubkey, localHtlcPubkey, cs.remoteParams.fundingPubKey,
+          remoteDelayedPaymentPubkey, cs.localParams.walletStaticPaymentBasepoint, remoteHtlcPubkey, localHtlcPubkey, cs.remoteParams.fundingPubKey,
           cs.localParams.keys.fundingKey.publicKey, remoteCommit.spec, cs.channelFeatures.commitmentFormat)
 
       // Remember we are looking at the remote commitment so IN for them is really OUT for us and vice versa
@@ -303,7 +311,7 @@ object Helpers {
       val feeratePerKwHtlc = feeEstimator.getFeeratePerKw(target = 3)
       val preimages = extractRevealedPreimages(cs.localChanges.all)
 
-      val htlcTxes = remoteCommit.spec.htlcs.toList.flatMap {
+      remoteCommit.spec.htlcs.toList.flatMap {
         case OutgoingHtlc(add: UpdateAddHtlc) if preimages.contains(add.paymentHash) => generateTx {
           // Incoming (seen as outgoing from their side) htlc for which we have the preimage: we spend it directly right away
           val claimToSig = cs.localParams.keys.sign(_: ClaimHtlcSuccessTx, cs.localParams.keys.htlcKey.privateKey, remoteCommit.remotePerCommitmentPoint, TxOwner.Local, format)
@@ -321,10 +329,6 @@ object Helpers {
         case _ =>
           None
       }
-
-      val successTxs = htlcTxes.collect { case success: ClaimHtlcSuccessTx => success.tx }
-      val timeoutTxs = htlcTxes.collect { case timeout: ClaimHtlcTimeoutTx => timeout.tx }
-      RemoteCommitPublished(tx, claimRemoteMainOutput(cs, tx, feeEstimator), successTxs, timeoutTxs)
     }
 
     // A preimage which arrives after a force-close changes only the HTLC claims: the claim of our main output can be in the chain already,
