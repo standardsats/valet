@@ -32,6 +32,7 @@ class RemoteCommitClaimSpec {
 
   val commitInput: InputInfo = Funding.makeFundingInputInfo(ByteVector32.One, 0, Satoshi(1000000L), keys.fundingKey.publicKey, remoteParams.fundingPubKey)
   val feeEstimator: FeeEstimator = new FeeEstimator { def getFeeratePerKw(target: Int): FeeratePerKw = FeeratePerKw(Satoshi(2500L)) }
+  val higherFeeEstimator: FeeEstimator = new FeeEstimator { def getFeeratePerKw(target: Int): FeeratePerKw = FeeratePerKw(Satoshi(5000L)) }
 
   def add(id: Long, amount: MilliSatoshi, preimage: ByteVector32): UpdateAddHtlc =
     UpdateAddHtlc(channelId, id, amount, Crypto.sha256(preimage), CltvExpiry(500000L), OnionRoutingPacket(0, ByteVector.fill(33)(2), ByteVector.empty, ByteVector32.Zeroes))
@@ -47,13 +48,14 @@ class RemoteCommitClaimSpec {
     val spec = CommitmentSpec(FeeratePerKw(Satoshi(2500L)), toLocal = MilliSatoshi(1000000000L) - ourBalance - htlcAmount * 2, toRemote = ourBalance, htlcs = Set(OutgoingHtlc(theirs), IncomingHtlc(ours)))
     val commitTx = NormalCommits.makeRemoteTxs(features, 1L, localParams, remoteParams, commitInput, remotePoint, spec)._1.tx
     val remoteCommit = RemoteCommit(1L, spec, commitTx.txid, remotePoint)
-
-    val cs = NormalCommits(channelFlags = 0, channelId, features, remoteNextCommitInfo = Right(remotePoint), ShaChain.init, updateOpt = None, postCloseOutgoingResolvedIds = Set.empty,
-      RemoteNodeInfo(key(40).publicKey, NodeAddress.unresolved(9735, 127, 0, 0, 1), "peer"), localParams, remoteParams, LocalCommit(0L, spec, PublishableTxs(CommitTx(commitInput, commitTx), Nil)), remoteCommit,
-      LocalChanges(proposed = Nil, signed = UpdateFulfillHtlc(channelId, theirs.id, preimage1) :: Nil), RemoteChanges(proposed = Nil, acked = Nil), localNextHtlcId = 1L, remoteNextHtlcId = 1L, commitInput)
-
+    val cs = commits(features, remoteCommit, commitTx, fulfills = UpdateFulfillHtlc(channelId, theirs.id, preimage1) :: Nil, ShaChain.init)
     (commitTx, Closing.claimRemoteHtlcOutputs(cs, remoteCommit, commitTx, feeEstimator))
   }
+
+  def commits(features: ChannelFeatures, remoteCommit: RemoteCommit, commitTx: Transaction, fulfills: List[UpdateFulfillHtlc], theirSecrets: ShaChain): NormalCommits =
+    NormalCommits(channelFlags = 0, channelId, features, remoteNextCommitInfo = Right(remoteCommit.remotePerCommitmentPoint), theirSecrets, updateOpt = None, postCloseOutgoingResolvedIds = Set.empty,
+      RemoteNodeInfo(key(40).publicKey, NodeAddress.unresolved(9735, 127, 0, 0, 1), "peer"), localParams, remoteParams, LocalCommit(0L, remoteCommit.spec, PublishableTxs(CommitTx(commitInput, commitTx), Nil)),
+      remoteCommit, LocalChanges(proposed = Nil, signed = fulfills), RemoteChanges(proposed = Nil, acked = Nil), localNextHtlcId = 1L, remoteNextHtlcId = 1L, commitInput)
 
   def spendsItsHtlcOutput(commitTx: Transaction, claim: TransactionWithInputInfo): Boolean = {
     val spent = commitTx.txOut(claim.tx.txIn.head.outPoint.index.toInt)
@@ -80,5 +82,42 @@ class RemoteCommitClaimSpec {
       }
 
       assertTrue(s"$channelType: claims do not spend their HTLC outputs for seeds $failed", failed.isEmpty)
+    }
+
+  // Their commit tx which is revoked and their tx which spends two HTLC outputs of it: this returns our view of a channel, a tx of theirs, and what we have published by the time that tx is seen
+  def revokedHtlcTx(channelType: SupportedChannelType): (NormalCommits, Transaction, RevokedCommitPublished) = {
+    val features = ChannelFeatures.fromChannelType(channelType)
+    val (theirSecret, revokedIndex) = (key(60), 4L)
+    val (ours1, ours2) = (add(0L, MilliSatoshi(50000000L), ByteVector32.One), add(1L, MilliSatoshi(60000000L), ByteVector32.Zeroes))
+    val spec = CommitmentSpec(FeeratePerKw(Satoshi(2500L)), toLocal = MilliSatoshi(590000000L), toRemote = MilliSatoshi(300000000L), htlcs = Set(IncomingHtlc(ours1), IncomingHtlc(ours2)))
+    val (commitTx, _, successTxs) = NormalCommits.makeRemoteTxs(features, revokedIndex, localParams, remoteParams, commitInput, theirSecret.publicKey, spec)
+
+    // With anchors we sign their HTLC txs with SIGHASH_SINGLE | SIGHASH_ANYONECANPAY, so they can spend many HTLC outputs of their commit tx with one tx
+    val htlcTx = Transaction(version = 2, txIn = successTxs.flatMap(_.tx.txIn), txOut = successTxs.flatMap(_.tx.txOut), lockTime = 0L)
+    assertEquals(2, htlcTx.txOut.size)
+
+    val theirSecrets = ShaChain.init.addHash(theirSecret.value, 0xFFFFFFFFFFFFL - revokedIndex)
+    val cs = commits(features, RemoteCommit(revokedIndex + 1, spec, ByteVector32.Zeroes, key(61).publicKey), commitTx.tx, fulfills = Nil, theirSecrets)
+    (cs, htlcTx, RevokedCommitPublished(commitTx.tx, claimMainOutputTx = None, mainPenaltyTx = None, htlcPenaltyTxs = Nil, claimHtlcDelayedPenaltyTxs = Nil))
+  }
+
+  @Test
+  def everyOutputOfRevokedHtlcTxIsPunished: Unit =
+    for (channelType <- ChannelTypes.AnchorOutputs :: ChannelTypes.AnchorOutputsZeroFeeHtlcTx :: Nil) {
+      val (cs, htlcTx, published) = revokedHtlcTx(channelType)
+      val penaltyTxs = Closing.claimRevokedHtlcTxOutputs(cs, published, htlcTx, feeEstimator)._2.claimHtlcDelayedPenaltyTxs
+
+      penaltyTxs.foreach(penaltyTx => Transaction.correctlySpends(penaltyTx, htlcTx :: Nil, ScriptFlags.STANDARD_SCRIPT_VERIFY_FLAGS))
+      assertEquals(s"$channelType: not every output is punished", Set(OutPoint(htlcTx, 0), OutPoint(htlcTx, 1)), penaltyTxs.flatMap(_.txIn).map(_.outPoint).toSet)
+      // The same tx is seen once for each HTLC output which it spends, it is punished once: nothing is made or published again, even if a feerate has changed
+      val (penaltyTxsAgain, publishedAgain) = Closing.claimRevokedHtlcTxOutputs(cs, published.copy(claimHtlcDelayedPenaltyTxs = penaltyTxs), htlcTx, higherFeeEstimator)
+      assertEquals(penaltyTxs, publishedAgain.claimHtlcDelayedPenaltyTxs)
+      assertEquals(Nil, penaltyTxsAgain)
+
+      // A penalty tx for one output may be all that we have: a version of a wallet which made a single one is replaced by this one, or a fee was too high for another output
+      val (penaltyTxsRest, publishedRest) = Closing.claimRevokedHtlcTxOutputs(cs, published.copy(claimHtlcDelayedPenaltyTxs = penaltyTxs take 1), htlcTx, higherFeeEstimator)
+      assertEquals(s"$channelType: an output is left to them", penaltyTxs.drop(1).flatMap(_.txIn).map(_.outPoint), penaltyTxsRest.flatMap(_.txIn).map(_.outPoint))
+      penaltyTxsRest.foreach(penaltyTx => Transaction.correctlySpends(penaltyTx, htlcTx :: Nil, ScriptFlags.STANDARD_SCRIPT_VERIFY_FLAGS))
+      assertEquals(penaltyTxs.take(1) ++ penaltyTxsRest, publishedRest.claimHtlcDelayedPenaltyTxs)
     }
 }
