@@ -2,7 +2,7 @@ package immortan
 
 import com.softwaremill.quicklens._
 import fr.acinq.bitcoin.Crypto.PrivateKey
-import fr.acinq.bitcoin.{ByteVector32, Transaction}
+import fr.acinq.bitcoin.{ByteVector32, Crypto, Transaction}
 import fr.acinq.eclair._
 import fr.acinq.eclair.blockchain._
 import fr.acinq.eclair.blockchain.electrum.ElectrumWallet.GenerateTxResponse
@@ -31,6 +31,11 @@ object ChannelNormal {
   // the unsigned uint64 range expected by peers tracking aliases as UInt64.
   def stableAlias(channelId: ByteVector32): Long =
     channelId.bytes.take(8).toArray.foldLeft(0L)((acc, b) => (acc << 8) | (b & 0xff)) & 0x0000ffffffffffffL
+
+  // HTLC infos of a channel are stored under this id and are removed by it once a channel is closed
+  // It is made of a secret of a channel, so a peer can neither choose nor guess it: one channel can not remove HTLC infos of another channel
+  // Stored infos are removed by this id only, so a way it is made stays the same in versions to come
+  def htlcInfoId(cs: NormalCommits): Long = Crypto.sha256(cs.localParams.keys.shaSeed.bytes ++ cs.channelId.bytes).bytes.take(8).toLong()
 
   def make(initListeners: Set[ChannelListener], normalData: HasNormalCommitments, bag: ChannelBag): ChannelNormal = new ChannelNormal(bag) {
     def SEND(messages: LightningMessage*): Unit = CommsTower.sendMany(messages, normalData.commitments.remoteInfo.nodeSpecificPair)
@@ -363,7 +368,7 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
         val out = Transactions.trimOfferedHtlcs(norm.commitments.remoteParams.dustLimit, nextRemoteCommit.spec, norm.commitments.channelFeatures.commitmentFormat)
         val in = Transactions.trimReceivedHtlcs(norm.commitments.remoteParams.dustLimit, nextRemoteCommit.spec, norm.commitments.channelFeatures.commitmentFormat)
         // This includes hashing and db calls on potentially dozens of in-flight HTLCs, do this in separate thread but throw if it fails to know early
-        Rx.ioQueue.foreach(_ => bag.putHtlcInfos(out ++ in, norm.shortChannelId, nextRemoteCommit.index), throw _)
+        Rx.ioQueue.foreach(_ => bag.putHtlcInfos(out ++ in, ChannelNormal.htlcInfoId(norm.commitments), nextRemoteCommit.index), throw _)
         StoreBecomeSend(norm.copy(commitments = commits1), OPEN, commitSigMessage)
 
 
@@ -639,7 +644,8 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
 
         if (isClosed) bag.db txWrap {
           // We only remove a channel from db here, it will disapper on next restart
-          closing1.commitments.updateOpt.map(_.shortChannelId).foreach(bag.rmHtlcInfos)
+          // A short id from a channel update is not used here: it may be an alias which a peer has chosen
+          bag.rmHtlcInfos(ChannelNormal htlcInfoId closing1.commitments)
           bag.delete(closing1.channelId)
         }
 
