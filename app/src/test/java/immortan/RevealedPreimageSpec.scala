@@ -90,7 +90,9 @@ class RevealedPreimageSpec {
     }
   }
 
-  def makeChannel: ChannelNormal = new ChannelNormal(new MemoryChannelBag) {
+  val bag = new MemoryChannelBag
+
+  def makeChannel: ChannelNormal = new ChannelNormal(bag) {
     def SEND(messages: LightningMessage*): Unit = sent ++= messages
     def STORE(data1: PersistentChannelData): PersistentChannelData = { stored = Some(data1); data1 }
     listeners = Set(listener)
