@@ -61,9 +61,10 @@ object BlockHeader extends BtcSerializer[BlockHeader] {
     * @return true if the input block header validates its expected proof of work
     */
   def checkProofOfWork(header: BlockHeader): Boolean = {
-    val (target, _, _) = decodeCompact(header.bits)
+    val (target, negative, overflow) = decodeCompact(header.bits)
     val hash = new BigInteger(1, header.blockId.toArray)
-    hash.compareTo(target) <= 0
+    // a target which is negative, zero or above 256 bits is not a valid one, any hash would meet the last one
+    !negative && !overflow && target.signum > 0 && hash.compareTo(target) <= 0
   }
 
   def calculateNextWorkRequired(lastHeader: BlockHeader, lastRetargetTime: Long): Long = {

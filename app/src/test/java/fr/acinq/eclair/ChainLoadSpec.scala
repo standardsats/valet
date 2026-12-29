@@ -73,6 +73,27 @@ class ChainLoadSpec {
   }
 
   @Test
+  def savedHeadersWhichAreNotValidAreRemoved: Unit = {
+    val (headers, otherChain) = (mine(100), mine(50, from = Block.RegtestGenesisBlock.header.copy(nonce = 3)))
+    // Saved headers start well, and the rest of them belongs to another chain
+    val db = dbWith(headers.take(20) ++ otherChain)
+    assertEquals(0, ElectrumChainSync.loadChain(regtestHash, Vector.empty, db).height)
+    assertEquals(None, db.getTip)
+
+    // A header is not saved while another one has its height: headers which a server gives next are saved since bad ones are gone, and they are loaded at a next start
+    db.addHeaders(Block.RegtestGenesisBlock.header +: headers, startHeight = 0)
+    assertEquals(headers.last, ElectrumChainSync.loadChain(regtestHash, Vector.empty, db).tip.header)
+
+    // The same goes for headers which come after a full period of good ones
+    val long = mine(4500)
+    val db1 = dbWith(long.take(4100) ++ otherChain)
+    val chain1 = ElectrumChainSync.loadChain(regtestHash, Vector.empty, db1)
+    assertTrue(chain1.checkpoints.isEmpty)
+    assertEquals(0, chain1.height)
+    assertEquals(None, db1.getTip)
+  }
+
+  @Test
   def badChunkAfterProgressRestartsOnlyOnce: Unit = {
     val system = ActorSystem("chain-restart-test")
     val messages = new LinkedBlockingQueue[Any]
