@@ -6,9 +6,9 @@ import akka.util.Timeout
 import fr.acinq.bitcoin.DeterministicWallet.derivePublicKey
 import fr.acinq.bitcoin._
 import fr.acinq.eclair.TestElectrumNetwork._
-import fr.acinq.eclair.blockchain.electrum.ElectrumClient.{AddStatusListener, ElectrumReady, GetMerkleResponse}
+import fr.acinq.eclair.blockchain.electrum.ElectrumClient.{AddStatusListener, ElectrumReady, GetMerkleResponse, computeScriptHash}
 import fr.acinq.eclair.blockchain.electrum.ElectrumClientPool.{Connections, GetConnections, InitConnect}
-import fr.acinq.eclair.blockchain.electrum.ElectrumWallet.{TransactionNotSeen, TransactionReceived, WalletReady}
+import fr.acinq.eclair.blockchain.electrum.ElectrumWallet.{TransactionNotSeen, TransactionReceived, TransactionRejected, WalletReady}
 import fr.acinq.eclair.blockchain.electrum._
 import fr.acinq.eclair.blockchain.electrum.db.sqlite.SqliteWalletDb.{persistentDataCodec, sentTxsCodec}
 import fr.acinq.eclair.blockchain.electrum.db.{CompleteChainWalletInfo, SigningWallet, WalletDb}
@@ -19,7 +19,7 @@ import org.junit.Assert._
 import org.junit.Test
 import scodec.bits.ByteVector
 
-import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.{LinkedBlockingQueue, TimeUnit}
 import java.util.concurrent.atomic.{AtomicLong, AtomicReference}
 import scala.collection.JavaConverters._
 import scala.concurrent.duration._
@@ -55,6 +55,7 @@ class SentTxSpec {
     val system: ActorSystem = ActorSystem("sent-tx-test")
     val received = new LinkedBlockingQueue[TransactionReceived]
     val notSeen = new LinkedBlockingQueue[TransactionNotSeen]
+    val ready = new LinkedBlockingQueue[WalletReady]
     val saved = new AtomicReference[ByteVector]
 
     object SavedWallets extends WalletDb {
@@ -66,7 +67,7 @@ class SentTxSpec {
     }
 
     system.eventStream.subscribe(system.actorOf(Props(new Actor {
-      def receive: Receive = { case event: TransactionReceived => received put event case event: TransactionNotSeen => notSeen put event }
+      def receive: Receive = { case event: TransactionReceived => received put event case event: TransactionNotSeen => notSeen put event case event: WalletReady => ready put event }
     })), classOf[ElectrumWallet.WalletEvent])
 
     ElectrumClientPool.loadFromChainHash = _ => servers.map(_.address).toSet
@@ -290,6 +291,31 @@ class SentTxSpec {
     }
   }
 
+  // A server was silent for so long that a user was told that a payment is sent, and then it says that it does not take it
+  @Test
+  def paymentWhichIsRejectedTooLateIsNotKept: Unit = withNetwork("a", "b", "c") { (network, servers) =>
+    withApp(network, servers, timing = BroadcastCheck.Timing(lookups = Seq(50.millis, 5.seconds), answer = 200.millis, lastAnswer = 250.millis)) { app =>
+      val rejected = new LinkedBlockingQueue[TransactionRejected]
+      app.system.eventStream.subscribe(app.system.actorOf(Props(new Actor { def receive: Receive = { case event: TransactionRejected => rejected put event } })), classOf[TransactionRejected])
+
+      app.master.behaviour = RejectsLate("min relay fee not met, 100 < 141", delay = 1000L)
+      val tx = app.send(50000L)
+      assertEquals(List(tx -> SentTx.CHECKING), app.sent)
+
+      val event = rejected.poll(20, TimeUnit.SECONDS)
+      assertEquals(tx, event.tx)
+      assertEquals("min relay fee not met, 100 < 141", event.reason)
+      assertEquals(Vector(tx), servers.flatMap(_.broadcasted))
+
+      // Its coins can be spent again, and it is not shown as a tx which is on its way
+      assertEquals(Nil, app.sent)
+      assertEquals(Satoshi(300000L), app.data.balance)
+      assertEquals(Nil, persistentDataCodec.decode(app.saved.get.toBitVector).require.value.sentTxs)
+      assertTrue(await(app.wallet doubleSpent tx).isDoubleSpent)
+      assertTrue(app.notSeen.isEmpty)
+    }
+  }
+
   // Such a reason comes from a second server, a first one has taken a tx
   @Test
   def reasonIsShownIfPaymentIsNotSeen: Unit = withNetwork("a", "b", "c") { (network, servers) =>
@@ -430,7 +456,123 @@ class SentTxSpec {
     }
   }
 
+  // A network drops a second payment too once a first one is boosted, so it can never be confirmed
+  @Test
+  def paymentWhichDependsOnReplacedOneIsForgotten: Unit = withNetwork("a", "b", "c") { (network, servers) =>
+    withApp(network, servers) { app =>
+      val tx = app.send(50000L)
+      app.awaitSettled(tx)
+      val child = app.send(210000L)
+      app.awaitSettled(child)
+      assertTrue(child.txIn.exists(_.outPoint.txid == tx.txid))
+
+      val bumped = await(app.wallet.makeRBFBump(tx, bumpedRate)).result.right.get.tx
+      assertTrue(await(app.wallet broadcast bumped))
+      eventually("a boosted payment is seen and listed")(app.sent.contains(bumped -> SentTx.SEEN) && app.data.isListed(bumped.txid))
+      eventually("nothing else is left")(app.sent.size == 1 && app.data.waitingTxs.isEmpty)
+      assertEquals(Satoshi(200000L) + change(bumped), app.data.balance)
+      assertEquals(Satoshi(0L), app.data.waitingChange)
+      assertEquals(Vector(bumped), network.mempool)
+    }
+  }
+
+  // Histories of scripts come one by one: a first of them which has a tx does not tell that coins of others are spent
+  @Test
+  def coinsAreReservedUntilTheirHistoriesHaveTx: Unit = withNetwork("a", "b", "c") { (network, servers) =>
+    withApp(network, servers) { app =>
+      val tx = app.send(250000L)
+      app.awaitSettled(tx)
+      assertEquals(2, tx.txIn.size)
+
+      val coins = Set(0L, 1L).map(id => computeScriptHash(ownScript(id)))
+      eventually("each history has a tx")(coins.forall(scriptHash => app.data.history(scriptHash).exists(_.txHash == tx.txid)))
+      val data = app.data
+      assertEquals(change(tx), data.balance)
+
+      // This is what a wallet has once a server has only told about change
+      val early = data.copy(history = data.history.map { case (scriptHash, items) => scriptHash -> (if (coins contains scriptHash) items.filterNot(_.txHash == tx.txid) else items) })
+      assertTrue(early.isListed(tx.txid))
+      assertEquals(Satoshi(0L), early.balance)
+      assertEquals(change(tx), early.waitingChange)
+      assertEquals(List(tx), early.waitingTxs.map(_.tx))
+
+      // A proof ends a wait for a tx, its coins are spent all the same
+      val proven = early.copy(proofs = early.proofs.updated(tx.txid, GetMerkleResponse(tx.txid, Nil, 1, 0, None))).withoutSettledTxs
+      assertEquals(Nil, proven.sentTxs)
+      assertEquals(change(tx), proven.balance)
+    }
+  }
+
+  // Both payments are on their way, a second one takes change of a first one
+  @Test
+  def changeWhichIsSpentIsNotCounted: Unit = withNetwork("a", "b", "c") { (network, servers) =>
+    withApp(network, servers) { app =>
+      val tx = app.send(50000L)
+      app.awaitSettled(tx)
+      val child = app.send(210000L)
+      app.awaitSettled(child)
+      val data = app.data
+
+      // A server does not list them anymore
+      val unlisted = data.copy(history = data.history.map { case (scriptHash, items) => scriptHash -> items.filterNot(item => item.txHash == tx.txid || item.txHash == child.txid) })
+      assertEquals(List(tx, child), unlisted.waitingTxs.map(_.tx))
+      assertEquals(Satoshi(0L), unlisted.balance)
+      assertEquals(change(child), unlisted.waitingChange)
+    }
+  }
+
+  // There may be no connection for a long time after an app is started
+  @Test
+  def paymentIsKnownBeforeConnection: Unit = withNetwork("a") { (network, servers) =>
+    var tx: Transaction = null
+    val stored = storedAfter(network, servers, slow) { app => tx = app.send(50000L) }
+    val savedServers = ElectrumClientPool.loadFromChainHash
+    servers.head.close()
+
+    val app = new App(network, servers, stored, slow)
+    try {
+      val event = app.ready.poll(5, TimeUnit.SECONDS)
+      assertNotNull("a wallet tells what it has", event)
+      assertEquals(List(tx), event.sentTxs.map(_.tx))
+      assertEquals(Satoshi(200000L), event.balance)
+      assertEquals(change(tx), event.waitingChange)
+      assertTrue(app.connections.master.isEmpty)
+    } finally {
+      ElectrumClientPool.loadFromChainHash = savedServers
+      app.close()
+    }
+  }
+
   private val spend = base.spend(EclairWallet.BIP84, Satoshi(150000L))
+
+  @Test
+  def paymentsWhichDependOnLostOneAreDropped: Unit = {
+    val (data, tx) = spend
+    def spendTo(parent: Transaction, index: Int): Transaction = Transaction(version = 2, txIn = TxIn(OutPoint(parent, index), ByteVector.empty, 0L) :: Nil, txOut = TxOut(Satoshi(10000L), ownScript(0)) :: Nil, lockTime = 0L)
+    val child = spendTo(tx, tx.txOut.indexWhere(_.publicKeyScript != recipient))
+    val grandchild = spendTo(child, index = 0)
+    val rival = tx.copy(lockTime = 1L)
+
+    def withRival(status: Int): ElectrumData = data.copy(sentTxs = SentTx(tx, SentTx.SEEN) :: SentTx(child, SentTx.SEEN) :: SentTx(grandchild, SentTx.NOT_SEEN) :: SentTx(rival, status) :: Nil)
+
+    // It is not known yet which one gets to a block: all are kept, but only the last one is counted
+    for (status <- Seq(SentTx.CHECKING, SentTx.NOT_SEEN)) {
+      val pending = withRival(status)
+      assertEquals(pending, pending.withoutSettledTxs)
+      assertEquals(List(rival), pending.currentSentTxs.map(_.tx))
+      assertEquals(change(rival), pending.waitingChange)
+    }
+
+    assertEquals(List(rival), withRival(SentTx.SEEN).withoutSettledTxs.sentTxs.map(_.tx))
+
+    // A parent is not sent by this app, and another tx which spends its coins is in a block
+    val transactions = data.transactions.updated(tx.txid, tx).updated(rival.txid, rival)
+    val children = data.copy(transactions = transactions, sentTxs = SentTx(child, SentTx.SEEN) :: SentTx(grandchild, SentTx.NOT_SEEN) :: Nil)
+    assertEquals(children, children.withoutSettledTxs)
+    assertEquals(Nil, children.copy(proofs = Map(rival.txid -> GetMerkleResponse(rival.txid, Nil, 1, 0, None))).withoutSettledTxs.sentTxs)
+    // It is fine if it is a parent which is there
+    assertEquals(children.sentTxs, children.copy(proofs = Map(tx.txid -> GetMerkleResponse(tx.txid, Nil, 1, 0, None))).withoutSettledTxs.sentTxs)
+  }
 
   @Test
   def sentTxIsDoneWithOnceBlockHasItOrItsCoins: Unit = {

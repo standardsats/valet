@@ -205,6 +205,7 @@
     <string name="tx_send_again">Enviar novamente</string>
     <string name="tx_not_seen_explain">Outros servidores ainda não têm esta transação: %1$s\n\nSuas moedas ficam reservadas, então um novo pagamento usa apenas outras moedas. A carteira procura e envia a transação novamente sempre que se conecta. Você também pode tocar em Enviar novamente na transação.</string>
     <string name="tx_not_seen_reason">Um servidor diz: %1$s</string>
+    <string name="tx_rejected_explain">Esta transação foi recusada depois de ser mostrada como enviada: %1$s\n\nEla não é mantida e suas moedas podem ser gastas novamente.</string>
 
     <string name="popup_retry">Tente novamente</string>
     <string name="popup_view_invoice">Ver fatura</string>
@@ -420,6 +421,7 @@
     <string name="ln_info_await_close">Aguardando fechamento forçado…</string>
     <string name="ln_info_shutdown">Desligando&#8230;</string>
     <string name="ln_info_opening">Abrindo&#8230;</string>
+    <string name="ln_info_funding_cancelled">Abertura cancelada</string>
 
     <string name="ln_hosted_chan_drain_impossible_few_funds">Não é possível transferir os fundos deste canal hospedado no momento porque o valor nele é muito pequeno.</string>
     <string name="ln_hosted_chan_drain_impossible_no_chans">Não é possível transferir os fundos deste canal hospedado no momento porque não há canais normais capazes de receber.</string>

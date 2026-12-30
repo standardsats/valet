@@ -5,8 +5,10 @@ import fr.acinq.bitcoin._
 import fr.acinq.eclair._
 import fr.acinq.eclair.blockchain.EclairWallet
 import fr.acinq.eclair.blockchain.electrum.ElectrumWallet.CompleteTransactionResponse
-import fr.acinq.eclair.blockchain.electrum.{Blockchain, ElectrumData, ElectrumWalletType}
-import org.junit.Assert.assertEquals
+import fr.acinq.eclair.blockchain.electrum.ElectrumClient.{TransactionHistoryItem, computeScriptHash}
+import fr.acinq.eclair.blockchain.electrum.{Blockchain, ElectrumData, ElectrumWalletType, SentTx}
+import fr.acinq.eclair.blockchain.fee.FeeratePerKw
+import org.junit.Assert.{assertEquals, assertFalse, assertTrue}
 import org.junit.Test
 import scodec.bits._
 
@@ -30,6 +32,35 @@ class BoostDestinationsSpec {
     // There is no address for a data output, a bare public key, an unknown witness version, a hash of a wrong size and for bytes which are not a script
     for (script <- Seq(hex"6a0401020304", hex"21" ++ ByteVector.fill(33)(2) ++ hex"ac", hex"5220" ++ ByteVector.fill(32)(1), hex"0015" ++ ByteVector.fill(21)(1), hex"4c", ByteVector.empty))
       assertEquals(None, publicKeyScriptToAddress(script, Block.LivenetGenesisBlock.hash))
+  }
+
+  // A user has agreed to one tx, so it is not sent if it can not do its work anymore, and no other one is made in its place
+  @Test
+  def reviewedTxIsOnlySentIfItStillReplaces: Unit = {
+    val ewt = ElectrumWalletType.makeSigningType(EclairWallet.BIP84, generate(ByteVector.fill(32)(7)), Block.LivenetGenesisBlock.hash)
+    val key = derivePublicKey(ewt.accountMaster, 0L)
+    val script = ewt.writePublicKeyScriptHash(key.publicKey)
+    val coins = Transaction(version = 2, txIn = Nil, txOut = TxOut(Satoshi(50000L), script) :: TxOut(Satoshi(60000L), script) :: Nil, lockTime = 0L)
+
+    val empty = ElectrumData(ewt, Blockchain(ewt.chainHash, checkpoints = Vector.empty, headersMap = Map.empty, bestchain = Vector.empty), Vector(key), Vector.empty, Nil, Map.empty, Map.empty, Map.empty, Map.empty, Map.empty)
+    val data = empty.copy(transactions = Map(coins.txid -> coins), history = Map(computeScriptHash(script) -> List(TransactionHistoryItem(1, coins.txid))))
+    def spend(sequence: Long, amount: Long, indexes: Int*): Transaction = Transaction(version = 2, txIn = for (index <- indexes) yield TxIn(OutPoint(coins, index), ByteVector.empty, sequence), txOut = TxOut(Satoshi(amount), script) :: Nil, lockTime = 0L)
+
+    // A replacement takes one more coin to pay a higher fee
+    val sent = spend(EclairWallet.OPT_IN_FULL_RBF, 49000L, 0)
+    val replacement = spend(EclairWallet.OPT_IN_FULL_RBF, 100000L, 0, 1)
+    val reviewed = HubActivity.ReviewedReplacement(FeeratePerKw(Satoshi(5000L)), CompleteTransactionResponse(Map.empty, data, replacement, Satoshi(10000L)))
+
+    def withSent(sentTxs: SentTx*): ElectrumData = data.copy(sentTxs = sentTxs.toList)
+    assertTrue(reviewed.canStillReplace(sent, withSent(SentTx(sent))))
+    // This coin was taken by another payment while a user was looking at a replacement
+    val payment = spend(EclairWallet.OPT_IN_FULL_RBF, 59000L, 1)
+    assertFalse(reviewed.canStillReplace(sent, withSent(SentTx(sent), SentTx(payment))))
+
+    // A tx with a final sequence is only replaced while nobody has it
+    val funding = spend(TxIn.SEQUENCE_FINAL, 49000L, 0)
+    assertTrue(reviewed.canStillReplace(funding, withSent(SentTx(funding, SentTx.NOT_SEEN))))
+    assertFalse(reviewed.canStillReplace(funding, withSent(SentTx(funding, SentTx.SEEN))))
   }
 
   @Test

@@ -21,11 +21,11 @@ import finance.valet.R.string._
 import finance.valet.sqlite._
 import com.guardanis.applock.AppLock
 import com.softwaremill.quicklens._
-import fr.acinq.bitcoin.{Block, ByteVector32, Satoshi, SatoshiLong}
+import fr.acinq.bitcoin.{Block, ByteVector32, Satoshi, SatoshiLong, Transaction}
 import fr.acinq.eclair._
 import fr.acinq.eclair.blockchain.electrum.ElectrumClient.SSL
 import fr.acinq.eclair.blockchain.electrum.ElectrumClientPool.ElectrumServerAddress
-import fr.acinq.eclair.blockchain.electrum.ElectrumWallet.{TransactionReceived, WalletReady}
+import fr.acinq.eclair.blockchain.electrum.ElectrumWallet.{TransactionReceived, TransactionRejected, WalletReady}
 import fr.acinq.eclair.blockchain.electrum._
 import fr.acinq.eclair.blockchain.electrum.db.{CompleteChainWalletInfo, SigningWallet, WatchingWallet}
 import fr.acinq.eclair.blockchain.{CurrentBlockCount, EclairWallet}
@@ -61,6 +61,13 @@ object WalletApp {
   // A custom signet has the same genesis block as Mutinynet, so a setting tells them apart. It needs a custom Electrum server.
   // Set in makeOperational: channels on the device can keep the app on the chain of the local data
   var onCustomSignet: Boolean = false
+
+  // Descriptions are only kept in memory until a tx gets to a db. If an app was stopped before that then all we have is a tx itself, so its recipients are taken from there:
+  // without them it would look like a tx which has nothing to do with a user, and such txs are hidden by default
+  def describeSentTx(chans: Iterable[Channel], tx: Transaction, walletAddresses: List[String], chainHash: ByteVector32): TxDescription = {
+    val recipients = tx.txOut.flatMap(txOut => publicKeyScriptToAddress(txOut.publicKeyScript, chainHash)).filterNot(walletAddresses.contains).distinct.toList
+    TxDescription.define(chans, if (recipients.isEmpty) walletAddresses else recipients, tx)
+  }
 
   final val dbFileNameMisc = "misc.db"
   final val dbFileNameGraph = "graph.db"
@@ -341,17 +348,11 @@ object WalletApp {
     val watcher = LNParams.loggedActor(Props(new ElectrumWatcher(electrumPool, sync, params.headerDb)), "channel-watcher")
     val catcher = LNParams.loggedActor(Props(new WalletEventsCatcher), "events-catcher")
 
+    val storedWallets = chainWalletBag.listWallets.toList
     val walletExt: WalletExt =
-      (WalletExt(wallets = Nil, catcher, sync, electrumPool, watcher, params) /: chainWalletBag.listWallets) {
-        case ext ~ CompleteChainWalletInfo(core: SigningWallet, persistentSigningWalletData, lastBalance, label, false, _, _) =>
-          val signingWallet = ext.makeSigningWalletParts(core, lastBalance, label)
-          signingWallet.walletRef ! persistentSigningWalletData
-          ext.copy(wallets = signingWallet :: ext.wallets)
-
-        case ext ~ CompleteChainWalletInfo(core: WatchingWallet, persistentWatchingWalletData, lastBalance, label, false, _, _) =>
-          val watchingWallet = ext.makeWatchingWallet84Parts(core, lastBalance, label)
-          watchingWallet.walletRef ! persistentWatchingWalletData
-          ext.copy(wallets = watchingWallet :: ext.wallets)
+      (WalletExt(wallets = Nil, catcher, sync, electrumPool, watcher, params) /: storedWallets) {
+        case ext ~ CompleteChainWalletInfo(core: SigningWallet, _, lastBalance, label, false, _, _) => ext.copy(wallets = ext.makeSigningWalletParts(core, lastBalance, label) :: ext.wallets)
+        case ext ~ CompleteChainWalletInfo(core: WatchingWallet, _, lastBalance, label, false, _, _) => ext.copy(wallets = ext.makeWatchingWallet84Parts(core, lastBalance, label) :: ext.wallets)
       }
 
     LNParams.chainWallets = if (walletExt.wallets.isEmpty) {
@@ -390,6 +391,9 @@ object WalletApp {
         }
       }
 
+      // A channel was told that its funding tx is being cancelled if this one was meant to do that
+      override def onTransactionRejected(event: TransactionRejected): Unit = LNParams.cm.keepFunding(event.tx)
+
       override def onChainMasterSelected(event: InetSocketAddress): Unit = currentChainNode = event.asSome
 
       override def onChainDisconnected: Unit = currentChainNode = None
@@ -415,13 +419,16 @@ object WalletApp {
         }
 
         val fee = event.feeOpt.getOrElse(0L.sat)
-        val defDescription = TxDescription.define(LNParams.cm.all.values, Nil, event.tx)
+        def defDescription: TxDescription = if (isSentByUs) describeSentTx(LNParams.cm.all.values, event.tx, event.walletAddreses, LNParams.chainHash) else TxDescription.define(LNParams.cm.all.values, Nil, event.tx)
         val sentTxDescription = txDescriptions.getOrElse(event.tx.txid, default = defDescription)
         if (event.sent == event.received + fee) addChainTx(event.received, event.sent, sentTxDescription, isIncoming = 1L)
         else if (event.sent > event.received) addChainTx(event.received, event.sent - event.received - fee, sentTxDescription, isIncoming = 0L)
         else addChainTx(event.received - event.sent, event.sent, TxDescription.define(LNParams.cm.all.values, event.walletAddreses, event.tx), isIncoming = 1L)
       }
     }
+
+    // Wallets tell about txs which are still on their way as soon as they get their data, so this is only done once there is a listener for that
+    for ((wallet, stored) <- walletExt.wallets.reverse zip storedWallets) wallet.walletRef ! stored.data
 
     pf.listeners += LNParams.cm.opm
     // Get channels and still active FSMs up and running

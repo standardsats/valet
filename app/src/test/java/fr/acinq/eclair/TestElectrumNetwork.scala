@@ -25,6 +25,8 @@ object TestElectrumNetwork {
   // Says that there is no such tx even if it has one
   case object Denies extends Behaviour
   case class Rejects(message: String) extends Behaviour
+  // Refuses a tx, but one who sends it does not wait that long
+  case class RejectsLate(message: String, delay: Long) extends Behaviour
   // Never answers to a broadcast, but gives a tx to others if `isRelayed`
   case class Silent(isRelayed: Boolean) extends Behaviour
 }
@@ -42,9 +44,16 @@ class TestElectrumNetwork(tip: BlockHeader, tipHeight: Int, @volatile var mined:
     server
   }
 
-  // Only one of txs which spend the same coins may be in a mempool
-  private def withTx(txs: Vector[Transaction], tx: Transaction): Vector[Transaction] =
-    txs.filterNot(other => other.txIn.map(_.outPoint).exists(tx.txIn.map(_.outPoint).contains)) :+ tx
+  // Only one of txs which spend the same coins may be in a mempool, and those which depend on a replaced one leave it too
+  private def withTx(txs: Vector[Transaction], tx: Transaction): Vector[Transaction] = {
+    def withoutChildren(left: Vector[Transaction], gone: Vector[Transaction]): Vector[Transaction] = {
+      val (children, others) = left.partition(_.txIn.exists(txIn => gone.exists(_.txid == txIn.outPoint.txid)))
+      if (children.isEmpty) others else withoutChildren(others, children)
+    }
+
+    val (replaced, left) = txs.partition(other => other.txIn.map(_.outPoint).exists(tx.txIn.map(_.outPoint).contains))
+    if (txs contains tx) txs else withoutChildren(left, replaced) :+ tx
+  }
 
   def relay(tx: Transaction): Unit = synchronized {
     mempool = withTx(mempool, tx)
@@ -63,6 +72,7 @@ class TestElectrumNetwork(tip: BlockHeader, tipHeight: Int, @volatile var mined:
     @volatile var kept: Vector[Transaction] = Vector.empty
     @volatile var broadcasted: Vector[Transaction] = Vector.empty
     @volatile var lookedFor: Vector[String] = Vector.empty
+    @volatile var proven: Vector[String] = Vector.empty
     @volatile var connections: Vector[Connection] = Vector.empty
 
     // An address is loopback for all of them, so an operator is given explicitly
@@ -96,7 +106,10 @@ class TestElectrumNetwork(tip: BlockHeader, tipHeight: Int, @volatile var mined:
       case ("server.ping", _) => Some(Right(JNull))
       case ("blockchain.headers.subscribe", _) => Some(Right(JObject("height" -> JInt(tipHeight), "hex" -> JString(BlockHeader.write(tip).toHex))))
       case ("blockchain.scripthash.subscribe", Seq(scriptHash)) => Some(Right(status(ByteVector32 fromValidHex scriptHash)))
-      case ("blockchain.transaction.get_merkle", Seq(_, height)) => Some(Right(JObject("merkle" -> JArray(Nil), "block_height" -> JInt(height.toInt), "pos" -> JInt(0))))
+      case ("blockchain.transaction.get_merkle", Seq(txid, height)) =>
+        TestElectrumNetwork.this.synchronized { proven :+= txid }
+        Some(Right(JObject("merkle" -> JArray(Nil), "block_height" -> JInt(height.toInt), "pos" -> JInt(0))))
+
       case ("blockchain.scripthash.get_history", Seq(scriptHash)) =>
         val items = for ((tx, height) <- history(ByteVector32 fromValidHex scriptHash)) yield JObject("tx_hash" -> JString(tx.txid.toHex), "height" -> JInt(height))
         Some(Right(JArray(items.toList)))
@@ -120,6 +133,9 @@ class TestElectrumNetwork(tip: BlockHeader, tipHeight: Int, @volatile var mined:
             ok
           case Discards => ok
           case Rejects(message) => Some(Left(message))
+          case RejectsLate(message, delay) =>
+            Thread sleep delay
+            Some(Left(message))
           case Silent(isRelayed) =>
             if (isRelayed) update(relay(tx))
             None

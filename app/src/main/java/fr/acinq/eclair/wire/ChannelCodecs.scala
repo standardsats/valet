@@ -12,9 +12,9 @@ import fr.acinq.eclair.wire.CommonCodecs._
 import fr.acinq.eclair.wire.LightningMessageCodecs._
 import fr.acinq.eclair.{FeatureSupport, Features, MilliSatoshi}
 import immortan.{HostedCommits, RemoteNodeInfo}
-import scodec.bits.ByteVector
+import scodec.bits.{BitVector, ByteVector}
 import scodec.codecs._
-import scodec.{Attempt, Codec}
+import scodec.{Attempt, Codec, DecodeResult}
 
 
 object ChannelCodecs {
@@ -247,12 +247,19 @@ object ChannelCodecs {
       (spentMapCodec withContext "irrevocablySpent")
   }.as[RevokedCommitPublished]
 
+  // These were added later, so there is nothing but padding of a last byte to read in data which an older version has stored
+  val cancelTxsCodec: Codec[List[Transaction]] = Codec[List[Transaction]](
+    (cancelTxs: List[Transaction]) => listOfN(uint16, txCodec).encode(cancelTxs),
+    (wire: BitVector) => if (wire.sizeLessThan(8)) Attempt.successful(DecodeResult(Nil, wire)) else listOfN(uint16, txCodec).decode(wire)
+  )
+
   val DATA_WAIT_FOR_FUNDING_CONFIRMED_Codec = {
     (commitmentsCodec withContext "commitments") ::
       (optional(bool8, txCodec) withContext "fundingTx") ::
       (int64 withContext "waitingSince") ::
       (either(bool8, lengthDelimited(fundingCreatedCodec), lengthDelimited(fundingSignedCodec)) withContext "lastSent") ::
-      (optional(bool8, lengthDelimited(fundingLockedCodec)) withContext "deferred")
+      (optional(bool8, lengthDelimited(fundingLockedCodec)) withContext "deferred") ::
+      (cancelTxsCodec withContext "cancelTxs")
   }.as[DATA_WAIT_FOR_FUNDING_CONFIRMED]
 
   val DATA_WAIT_FOR_FUNDING_LOCKED_Codec = {

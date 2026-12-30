@@ -201,6 +201,7 @@
     <string name="tx_send_again">Enviar de nuevo</string>
     <string name="tx_not_seen_explain">Otros servidores aún no tienen esta transacción: %1$s\n\nSus monedas quedan reservadas, así que un nuevo pago solo usa otras monedas. La billetera la busca y la envía de nuevo cada vez que se conecta. También puede tocar Enviar de nuevo en la transacción.</string>
     <string name="tx_not_seen_reason">Un servidor dice: %1$s</string>
+    <string name="tx_rejected_explain">Esta transacción fue rechazada después de mostrarse como enviada: %1$s\n\nNo se conserva y sus monedas se pueden gastar de nuevo.</string>
 
     <string name="popup_retry">Reintentar pago</string>
     <string name="popup_view_invoice">Ver factura</string>
@@ -416,6 +417,7 @@
     <string name="ln_info_await_close">Esperando cierre forzoso&#8230;</string>
     <string name="ln_info_shutdown">Cerrando&#8230;</string>
     <string name="ln_info_opening">Abriendo&#8230;</string>
+    <string name="ln_info_funding_cancelled">Apertura cancelada</string>
 
     <string name="ln_hosted_chan_drain_impossible_few_funds">Los fondos no se pueden mover del canal hospedado en este momento porque un monto que contiene es muy pequeño.</string>
     <string name="ln_hosted_chan_drain_impossible_no_chans">Los fondos no se pueden mover de este canal hospedado porque no existe un canal Lightning capaz de recibirlos actualmente.</string>

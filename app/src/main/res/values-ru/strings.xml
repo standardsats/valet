@@ -205,6 +205,7 @@
     <string name="tx_send_again">Отправить снова</string>
     <string name="tx_not_seen_explain">На других серверах этой транзакции пока нет: %1$s\n\nЕё монеты остаются в резерве, поэтому новый платёж использует только другие монеты. Кошелёк ищет её и отправляет снова при каждом подключении. Также можно нажать «Отправить снова» в самой транзакции.</string>
     <string name="tx_not_seen_reason">Ответ сервера: %1$s</string>
+    <string name="tx_rejected_explain">Эта транзакция была отклонена после того, как была показана отправленной: %1$s\n\nОна не сохранена, её монеты снова можно потратить.</string>
 
     <string name="popup_retry">Повторить попытку</string>
     <string name="popup_view_invoice">Просмотреть инвойс</string>
@@ -426,6 +427,7 @@
     <string name="ln_info_await_close">Ожидается форс-закрытие&#8230;</string>
     <string name="ln_info_shutdown">Канал закрывается&#8230;</string>
     <string name="ln_info_opening">Открытие&#8230;</string>
+    <string name="ln_info_funding_cancelled">Открытие отменено</string>
 
     <string name="ln_hosted_chan_drain_impossible_few_funds">На данный момент средства из этого hosted-канала не могут быть перемещены потому что в нем слишком мало денег.</string>
     <string name="ln_hosted_chan_drain_impossible_no_chans">На данный момент средства из этого hosted-канала не могут быть перемещены потому что в кошельке нет каналов, способных принимать деньги.</string>

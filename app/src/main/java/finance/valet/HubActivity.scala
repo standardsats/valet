@@ -31,8 +31,8 @@ import fr.acinq.bitcoin._
 import fr.acinq.eclair._
 import fr.acinq.eclair.blockchain.EclairWallet
 import fr.acinq.eclair.blockchain.BroadcastResult
-import fr.acinq.eclair.blockchain.electrum.ElectrumWallet.{GenerateTxResponse, RBFResponse, TransactionNotSeen, WalletReady}
-import fr.acinq.eclair.blockchain.electrum.{ElectrumEclairWallet, ElectrumWallet, SentTx}
+import fr.acinq.eclair.blockchain.electrum.ElectrumWallet.{GenerateTxResponse, RBFResponse, TransactionNotSeen, TransactionRejected, WalletReady}
+import fr.acinq.eclair.blockchain.electrum.{ElectrumData, ElectrumEclairWallet, ElectrumWallet, SentTx}
 import fr.acinq.eclair.blockchain.fee.{FeeratePerByte, FeeratePerKw}
 import fr.acinq.eclair.channel._
 import fr.acinq.eclair.transactions.{LocalFulfill, RemoteFulfill, Scripts}
@@ -173,6 +173,17 @@ object HubActivity {
         }
     }
 
+  // A tx which replaces another one, it is shown to a user together with a feerate which it was made for
+  // This very tx is sent if a user agrees: another one could have a higher fee, which may be taken from what a recipient gets
+  case class ReviewedReplacement(rate: FeeratePerKw, response: GenerateTxResponse) {
+    // While a user was looking at it, its coins could have been spent by another tx of ours, and a tx which does not signal RBF could have got to a network
+    def canStillReplace(replacedTx: Transaction, data: ElectrumData): Boolean = {
+      val isReplaceable = replacedTx.txIn.forall(_.sequence <= EclairWallet.OPT_IN_FULL_RBF) || data.isNotSeen(replacedTx.txid)
+      val spendable = data.utxos.map(_.item.outPoint).toSet ++ replacedTx.txIn.map(_.outPoint)
+      isReplaceable && response.tx.txIn.forall(spendable contains _.outPoint)
+    }
+  }
+
   private def shortTxid(txid: ByteVector32): String = txid.toHex.take(12)
 
   private def feeRateSatPerVbyte(rate: FeeratePerKw): String = {
@@ -226,6 +237,8 @@ object HubActivity {
         val rejectionType = rejected.rejectionType.getOrElse("unknown")
         val required = rejected.requiredTotalFeeSat.map(_.toString).getOrElse("none")
         s"$base outcome=rejected rejection_type=$rejectionType required_total_fee_sat=$required"
+      case BroadcastResult.NotSent =>
+        s"$base outcome=not-sent"
       case unknown: BroadcastResult.UnknownOutcome =>
         s"$base outcome=unknown kind=${unknown.kind} detail_present=${unknown.detail.exists(_.nonEmpty)}"
     }
@@ -653,6 +666,45 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
       feeView.customFeerateOption.performClick
     }
 
+    // This is what a user has agreed to, so it is either sent as is or not sent at all
+    def sendReplacement(fromWallet: ElectrumEclairWallet, info: TxInfo, replacement: ReviewedReplacement, mode: Long, flow: String): Unit = {
+      val ReviewedReplacement(rate, response) = replacement
+      val rbfBumpOrder = SemanticOrder(info.txid.toHex, -System.currentTimeMillis)
+      val description = PlainTxDescription(addresses = Nil, None, rbfBumpOrder.asSome, None, None, RBFParams(info.txid, mode).asSome)
+
+      def log(line: String): Unit = LNParams.logBag.put("rbf-diagnostic", line)
+      def logFailure(stage: String)(err: Throwable): Unit = log(HubActivity.rbfStageExceptionDiagnostic(flow, stage, info.txid, rate, err))
+
+      val checked = for {
+        check <- fromWallet.doubleSpent(info.tx)
+        _ = if (check.depth > 0 || check.isDoubleSpent) throw new IllegalStateException("rbf-precheck-not-replaceable")
+        current <- fromWallet.getData
+        _ = if (!replacement.canStillReplace(info.tx, current.data)) throw new IllegalStateException("rbf-precheck-review-outdated")
+      } yield current.data
+
+      def broadcast(data: ElectrumData): Future[BroadcastResult] = {
+        log(HubActivity.rbfGenerationDiagnostic(flow, info.txid, rate, response.asRight))
+        WalletApp.txDescriptions(response.tx.txid) = description
+        // A funding tx of a channel may be what is replaced here, or it may depend on that
+        LNParams.cm.cancelFunding(response.tx, data withDescendants Set(info.txid))(notifyAndBroadcastDetailed(fromWallet, response.tx))
+      }
+
+      val attempt = HubActivity.rbfRouteAfterPrecheck(checked, checked.flatMap(broadcast), logFailure("precheck"), logFailure("broadcast"))
+
+      attempt.onComplete {
+        case Success(outcome) =>
+          log(HubActivity.rbfBroadcastDiagnostic(flow, info.txid, response.tx.txid, rate, outcome))
+          if (!outcome.isAccepted) onFail(me getString error_btc_broadcast_fail) else {
+            val parentLowestOrder = rbfBumpOrder.copy(order = Long.MaxValue)
+            val parentDesc = info.description.withNewOrderCond(parentLowestOrder.asSome)
+            WalletApp.txDataBag.updDescription(parentDesc, info.txid)
+          }
+
+        // A reason is in a log, a user must know that nothing is sent
+        case _ => onFail(me getString error_btc_broadcast_fail)
+      }
+    }
+
     def boostRBF(info: TxInfo): Unit = LNParams.chainWallets.findByPubKey(info.pubKey) match {
       case None => snack(contentWindow, getString(error_btc_no_wallet).html, dialog_ok, _.dismiss)
       case Some(fromWallet) => doBoostRBF(fromWallet, info)
@@ -675,26 +727,44 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
 
       val blockTarget = LNParams.feeRates.info.onChainFeeConf.feeTargets.fundingBlockTarget
       val target = LNParams.feeRates.info.onChainFeeConf.feeEstimator.getFeeratePerKw(blockTarget)
-      lazy val feeView: FeeView[RBFResponse] = new FeeView[RBFResponse](FeeratePerByte(target), body) {
+      // It is only used in UI thread
+      var reviewed = Option.empty[ReviewedReplacement]
+
+      lazy val feeView: FeeView[(FeeratePerKw, RBFResponse)] = new FeeView[(FeeratePerKw, RBFResponse)](FeeratePerByte(target), body) {
         rate = target
 
-        worker = new ThrottledWork[String, RBFResponse] {
-          def process(reason: String, response: RBFResponse): Unit = response.result match {
+        worker = new ThrottledWork[String, (FeeratePerKw, RBFResponse)] {
+          def process(reason: String, response: (FeeratePerKw, RBFResponse)): Unit = response._2.result match {
             case Left(ElectrumWallet.PARENTS_MISSING) => showRbfErrorDesc(tx_rbf_err_parents_missing)
             case Left(ElectrumWallet.FOREIGN_INPUTS) => showRbfErrorDesc(tx_rbf_err_foreign_inputs)
             case Left(ElectrumWallet.RBF_DISABLED) => showRbfErrorDesc(tx_rbf_err_rbf_disabled)
             case Left(ElectrumWallet.FORGED_TX) => showRbfErrorDesc(tx_rbf_err_forged)
-            case Right(res) =>
-              UITask(renderDestinations(rbfDestinationCaption, rbfDestinationRows, boostDestinations(res), showAmounts = true)).run
-              update(res.fee.toMilliSatoshi.asSome, showIssue = false)
+            case Right(res) => UITask {
+              // If a feerate has changed since then this tx is not what a user wants anymore
+              if (response._1 != rate) worker addWork "RATE-HAS-CHANGED" else {
+                reviewed = ReviewedReplacement(rate, res).asSome
+                renderDestinations(rbfDestinationCaption, rbfDestinationRows, boostDestinations(res), showAmounts = true)
+                update(res.fee.toMilliSatoshi.asSome, showIssue = false)
+              }
+            }.run
             case _ => error(new RuntimeException)
           }
 
-          def work(reason: String): Observable[RBFResponse] = Rx fromFutureOnIo fromWallet.makeRBFBump(info.tx, rate)
+          def work(reason: String): Observable[(FeeratePerKw, RBFResponse)] = {
+            val workRate = rate
+            Rx fromFutureOnIo fromWallet.makeRBFBump(info.tx, workRate).map(workRate -> _)
+          }
+
           override def error(exc: Throwable): Unit = update(feeOpt = None, showIssue = true)
         }
 
+        override def onRateChange: Unit = {
+          reviewed = None
+          updatePopupButton(getPositiveButton(alert), isEnabled = false)
+        }
+
         private def showRbfErrorDesc(descRes: Int): Unit = UITask {
+          reviewed = None
           updatePopupButton(getPositiveButton(alert), isEnabled = false)
           super.update(feeOpt = None, showIssue = false)
           setVis(isVisible = true, rbfIssue)
@@ -702,56 +772,16 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
         }.run
 
         override def update(feeOpt: Option[MilliSatoshi], showIssue: Boolean): Unit = UITask {
+          if (feeOpt.isEmpty) reviewed = None
           updatePopupButton(getPositiveButton(alert), isEnabled = feeOpt.isDefined)
           setVis(isVisible = false, rbfIssue)
           super.update(feeOpt, showIssue)
         }.run
       }
 
-      def attempt(alert: AlertDialog): Unit = {
-        val rbfParams = RBFParams(info.txid, TxDescription.RBF_BOOST)
-        val rbfBumpOrder = SemanticOrder(info.txid.toHex, -System.currentTimeMillis)
+      def attempt(alert: AlertDialog): Unit = for (replacement <- reviewed) {
         alert.dismiss
-
-        val checked = fromWallet.doubleSpent(info.tx).flatMap { check =>
-          if (check.depth < 1 && !check.isDoubleSpent) Future.successful(check)
-          else Future.failed(new IllegalStateException("rbf-precheck-not-replaceable"))
-        }
-
-        val generated = HubActivity.rbfRouteAfterPrecheck(
-          checked = checked,
-          generation = fromWallet.makeRBFBump(info.tx, feeView.rate),
-          onPrecheckError = err => LNParams.logBag.put("rbf-diagnostic", HubActivity.rbfStageExceptionDiagnostic("boost", "precheck", info.txid, feeView.rate, err)),
-          onGenerationError = err => LNParams.logBag.put("rbf-diagnostic", HubActivity.rbfGenerationExceptionDiagnostic("boost", info.txid, feeView.rate, err))
-        )
-
-        val rbfAttempt = generated.flatMap { rbfBumpRaw =>
-          LNParams.logBag.put("rbf-diagnostic", HubActivity.rbfGenerationDiagnostic("boost", info.txid, feeView.rate, rbfBumpRaw.result))
-          rbfBumpRaw.result match {
-            case Right(rbfBumpResponse) =>
-              val bumpDescription = PlainTxDescription(addresses = Nil, None, rbfBumpOrder.asSome, None, None, rbfParams.asSome)
-              Future.fromTry(Try(WalletApp.txDescriptions(rbfBumpResponse.tx.txid) = bumpDescription)).recoverWith { case err =>
-                LNParams.logBag.put("rbf-diagnostic", HubActivity.rbfStageExceptionDiagnostic("boost", "storage", info.txid, feeView.rate, err))
-                Future.failed(err)
-              }.flatMap(_ => notifyAndBroadcastDetailed(fromWallet, rbfBumpResponse.tx).recoverWith { case err =>
-                LNParams.logBag.put("rbf-diagnostic", HubActivity.rbfStageExceptionDiagnostic("boost", "broadcast", info.txid, feeView.rate, err))
-                Future.failed(err)
-              }.map { outcome =>
-                LNParams.logBag.put("rbf-diagnostic", HubActivity.rbfBroadcastDiagnostic("boost", info.txid, rbfBumpResponse.tx.txid, feeView.rate, outcome))
-                outcome
-              })
-            case Left(_) =>
-              Future.failed(new NoSuchElementException("rbf-generation-left"))
-          }
-        }
-
-        rbfAttempt.foreach { outcome =>
-          if (outcome.isAccepted) {
-            val parentLowestOrder = rbfBumpOrder.copy(order = Long.MaxValue)
-            val parentDesc = info.description.withNewOrderCond(parentLowestOrder.asSome)
-            WalletApp.txDataBag.updDescription(parentDesc, info.txid)
-          } else onFail(me getString error_btc_broadcast_fail)
-        }
+        sendReplacement(fromWallet, info, replacement, TxDescription.RBF_BOOST, flow = "boost")
       }
 
       lazy val alert = {
@@ -781,24 +811,43 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
 
       val blockTarget = LNParams.feeRates.info.onChainFeeConf.feeTargets.fundingBlockTarget
       val target = LNParams.feeRates.info.onChainFeeConf.feeEstimator.getFeeratePerKw(blockTarget)
-      lazy val feeView: FeeView[RBFResponse] = new FeeView[RBFResponse](FeeratePerByte(target), body) {
+      // It is only used in UI thread
+      var reviewed = Option.empty[ReviewedReplacement]
+
+      lazy val feeView: FeeView[(FeeratePerKw, RBFResponse)] = new FeeView[(FeeratePerKw, RBFResponse)](FeeratePerByte(target), body) {
         rate = target
 
-        worker = new ThrottledWork[String, RBFResponse] {
-          def process(reason: String, response: RBFResponse): Unit = response.result match {
+        worker = new ThrottledWork[String, (FeeratePerKw, RBFResponse)] {
+          def process(reason: String, response: (FeeratePerKw, RBFResponse)): Unit = response._2.result match {
             case Left(ElectrumWallet.PARENTS_MISSING) => showRbfErrorDesc(tx_rbf_err_parents_missing)
             case Left(ElectrumWallet.FOREIGN_INPUTS) => showRbfErrorDesc(tx_rbf_err_foreign_inputs)
             case Left(ElectrumWallet.RBF_DISABLED) => showRbfErrorDesc(tx_rbf_err_rbf_disabled)
             case Left(ElectrumWallet.FORGED_TX) => showRbfErrorDesc(tx_rbf_err_forged)
-            case Right(res) => update(res.fee.toMilliSatoshi.asSome, showIssue = false)
+            case Right(res) => UITask {
+              // If a feerate has changed since then this tx is not what a user wants anymore
+              if (response._1 != rate) worker addWork "RATE-HAS-CHANGED" else {
+                reviewed = ReviewedReplacement(rate, res).asSome
+                update(res.fee.toMilliSatoshi.asSome, showIssue = false)
+              }
+            }.run
             case _ => error(new RuntimeException)
           }
 
-          def work(reason: String): Observable[RBFResponse] = Rx fromFutureOnIo fromWallet.makeRBFReroute(info.tx, rate, changePubKeyScript)
+          def work(reason: String): Observable[(FeeratePerKw, RBFResponse)] = {
+            val workRate = rate
+            Rx fromFutureOnIo fromWallet.makeRBFReroute(info.tx, workRate, changePubKeyScript).map(workRate -> _)
+          }
+
           override def error(exception: Throwable): Unit = update(feeOpt = None, showIssue = true)
         }
 
+        override def onRateChange: Unit = {
+          reviewed = None
+          updatePopupButton(getPositiveButton(alert), isEnabled = false)
+        }
+
         private def showRbfErrorDesc(descRes: Int): Unit = UITask {
+          reviewed = None
           updatePopupButton(getPositiveButton(alert), isEnabled = false)
           super.update(feeOpt = None, showIssue = false)
           setVis(isVisible = true, rbfIssue)
@@ -806,56 +855,16 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
         }.run
 
         override def update(feeOpt: Option[MilliSatoshi], showIssue: Boolean): Unit = UITask {
+          if (feeOpt.isEmpty) reviewed = None
           updatePopupButton(getPositiveButton(alert), isEnabled = feeOpt.isDefined)
           setVis(isVisible = false, rbfIssue)
           super.update(feeOpt, showIssue)
         }.run
       }
 
-      def attempt(alert: AlertDialog): Unit = {
-        val rbfParams = RBFParams(info.txid, TxDescription.RBF_CANCEL)
-        val rbfBumpOrder = SemanticOrder(info.txid.toHex, -System.currentTimeMillis)
+      def attempt(alert: AlertDialog): Unit = for (replacement <- reviewed) {
         alert.dismiss
-
-        val checked = fromWallet.doubleSpent(info.tx).flatMap { check =>
-          if (check.depth < 1 && !check.isDoubleSpent) Future.successful(check)
-          else Future.failed(new IllegalStateException("rbf-precheck-not-replaceable"))
-        }
-
-        val generated = HubActivity.rbfRouteAfterPrecheck(
-          checked = checked,
-          generation = fromWallet.makeRBFReroute(info.tx, feeView.rate, changePubKeyScript),
-          onPrecheckError = err => LNParams.logBag.put("rbf-diagnostic", HubActivity.rbfStageExceptionDiagnostic("cancel", "precheck", info.txid, feeView.rate, err)),
-          onGenerationError = err => LNParams.logBag.put("rbf-diagnostic", HubActivity.rbfGenerationExceptionDiagnostic("cancel", info.txid, feeView.rate, err))
-        )
-
-        val rbfAttempt = generated.flatMap { rbfRerouteRaw =>
-          LNParams.logBag.put("rbf-diagnostic", HubActivity.rbfGenerationDiagnostic("cancel", info.txid, feeView.rate, rbfRerouteRaw.result))
-          rbfRerouteRaw.result match {
-            case Right(rbfReroute) =>
-              val bumpDescription = PlainTxDescription(addresses = Nil, None, rbfBumpOrder.asSome, None, None, rbfParams.asSome)
-              Future.fromTry(Try(WalletApp.txDescriptions(rbfReroute.tx.txid) = bumpDescription)).recoverWith { case err =>
-                LNParams.logBag.put("rbf-diagnostic", HubActivity.rbfStageExceptionDiagnostic("cancel", "storage", info.txid, feeView.rate, err))
-                Future.failed(err)
-              }.flatMap(_ => notifyAndBroadcastDetailed(fromWallet, rbfReroute.tx).recoverWith { case err =>
-                LNParams.logBag.put("rbf-diagnostic", HubActivity.rbfStageExceptionDiagnostic("cancel", "broadcast", info.txid, feeView.rate, err))
-                Future.failed(err)
-              }.map { outcome =>
-                LNParams.logBag.put("rbf-diagnostic", HubActivity.rbfBroadcastDiagnostic("cancel", info.txid, rbfReroute.tx.txid, feeView.rate, outcome))
-                outcome
-              })
-            case Left(_) =>
-              Future.failed(new NoSuchElementException("rbf-generation-left"))
-          }
-        }
-
-        rbfAttempt.foreach { outcome =>
-          if (outcome.isAccepted) {
-            val parentLowestOrder = rbfBumpOrder.copy(order = Long.MaxValue)
-            val parentDesc = info.description.withNewOrderCond(parentLowestOrder.asSome)
-            WalletApp.txDataBag.updDescription(parentDesc, info.txid)
-          } else onFail(me getString error_btc_broadcast_fail)
-        }
+        sendReplacement(fromWallet, info, replacement, TxDescription.RBF_CANCEL, flow = "cancel")
       }
 
       lazy val alert = {
@@ -1333,6 +1342,10 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
     override def onTransactionNotSeen(event: TransactionNotSeen): Unit = UITask {
       val reason = event.reason.map(text => "\n\n" + getString(tx_not_seen_reason).format(text)).getOrElse(new String)
       showPlainBackendMessage(getString(tx_not_seen_explain).format(event.tx.txid.toHex) + reason)
+    }.run
+
+    override def onTransactionRejected(event: TransactionRejected): Unit = UITask {
+      showPlainBackendMessage(getString(tx_rejected_explain).format(event.tx.txid.toHex) + "\n\n" + getString(tx_not_seen_reason).format(event.reason))
     }.run
   }
 
@@ -2470,6 +2483,7 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
     val fields = positions.map { idx =>
       val (container, extraInputLayout, extraInput) = singleInputPopup
       extraInputLayout.setHint(getString(seed_confirm_word_hint).format(idx + 1))
+      makeSensitive(extraInput)
       content.view.addView(container)
       (idx, extraInputLayout, extraInput)
     }
@@ -2490,7 +2504,7 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
         alert.dismiss
         snack(walletCards.recoveryPhrase, me getString seed_confirm_success, dialog_ok, _.dismiss)
       }
-    }, none, builder, dialog_ok, dialog_cancel)
+    }, none, builder, dialog_ok, dialog_cancel, hasSecrets = true)
   }
 
   // Payment actions

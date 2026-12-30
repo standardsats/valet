@@ -172,7 +172,8 @@ class ElectrumWatcher(client: ActorRef, chainSync: ActorRef, headerDb: HeaderDb)
       }.flatten
 
       // A proof tells if a tx which we publish, or another one which spends the same output, is in a block
-      if (item.height > 0 && published.exists(sent => sent.tx.txid == tx.txid || ElectrumWatcher.isConflict(sent.tx, tx))) client ! ElectrumClient.GetMerkle(tx.txid, item.height, Some(tx))
+      val ourTxs = published.map(_.tx) ++ delayedTxs(watches, block2tx)
+      if (item.height > 0 && ourTxs.exists(ourTx => ourTx.txid == tx.txid || ElectrumWatcher.isConflict(ourTx, tx))) client ! ElectrumClient.GetMerkle(tx.txid, item.height, Some(tx))
       context become running(height, tip, watches -- watchSpentTriggered -- watchConfirmedTriggered, scriptHashStatus, block2tx)
 
     case response @ ElectrumClient.GetMerkleResponse(tx_hash, _, txheight, pos, Some(tx: Transaction)) => headerAt(txheight) match {
@@ -184,8 +185,14 @@ class ElectrumWatcher(client: ActorRef, chainSync: ActorRef, headerDb: HeaderDb)
             channel ! WatchEventConfirmed(event, TxConfirmedAt(txheight.toInt, tx), pos)
             w
         }
-        forgetSettled(tx)
-        context become running(height, tip, watches -- triggered, scriptHashStatus, block2tx)
+
+        val settled = settledTxids(tx, delayedTxs(watches, block2tx))
+        published = published.filterNot(settled contains _.tx.txid)
+        tellNotSeen
+
+        val watches1 = watches.filterNot { case WatchConfirmed(_, _, _, _, BITCOIN_PARENT_TX_CONFIRMED(childTx)) => settled contains childTx.txid case _ => false }
+        val block2tx1 = block2tx.mapValues(_.filterNot(settled contains _.txid)).filter { case (_, txs) => txs.nonEmpty }
+        context become running(height, tip, watches1 -- triggered, scriptHashStatus, SortedMap(block2tx1.toSeq:_*))
 
       case Some(_) =>
         // The watch stays, its history and proof are asked for again on a next block
@@ -309,17 +316,15 @@ class ElectrumWatcher(client: ActorRef, chainSync: ActorRef, headerDb: HeaderDb)
     }
   }
 
-  // A block has this tx, so there is no need to publish it, or anything which spends the same outputs or depends on a tx which does
-  private def forgetSettled(mined: Transaction): Unit = {
-    @tailrec
-    def withChildren(txids: Set[ByteVector32]): Set[ByteVector32] = {
-      val children = published.map(_.tx).filter(_.txIn.exists(txids contains _.outPoint.txid)).map(_.txid)
-      if (children forall txids.contains) txids else withChildren(txids ++ children)
-    }
+  // These are not published yet: they wait for a block, or for a parent tx to be deep enough
+  private def delayedTxs(watches: Set[Watch], block2tx: SortedMap[Long, Seq[Transaction]]): Iterable[Transaction] =
+    block2tx.values.flatten ++ watches.collect { case WatchConfirmed(_, _, _, _, BITCOIN_PARENT_TX_CONFIRMED(childTx)) => childTx }
 
-    val lost = withChildren(published.map(_.tx).filter(ElectrumWatcher.isConflict(_, mined)).map(_.txid).toSet)
-    published = published.filterNot(sent => sent.tx.txid == mined.txid || lost.contains(sent.tx.txid))
-    tellNotSeen
+  // A block has this tx, so there is no need to publish it, now or later, or anything which spends the same outputs or depends on a tx which does
+  private def settledTxids(mined: Transaction, delayed: Iterable[Transaction]): Set[ByteVector32] = {
+    val ourTxs = published.map(_.tx) ++ delayed
+    val conflicts = ourTxs.filter(ourTx => ElectrumWatcher.isConflict(ourTx, mined)).map(_.txid).toSet
+    ElectrumWatcher.withDescendants(conflicts, ourTxs) + mined.txid
   }
 
   // It is normal for a tx to get to others in a while, so there is no alarm until a block comes
@@ -342,6 +347,13 @@ object ElectrumWatcher {
   case class ChannelTxsNotSeen(txids: Set[ByteVector32])
 
   def isConflict(tx: Transaction, other: Transaction): Boolean = tx.txid != other.txid && tx.txIn.map(_.outPoint).exists(other.txIn.map(_.outPoint).contains)
+
+  // Given txs and those of other ones which spend their outputs, directly or not: none of these can be confirmed without given ones
+  @tailrec
+  def withDescendants(txids: Set[ByteVector32], among: Iterable[Transaction]): Set[ByteVector32] = {
+    val children = among.filter(_.txIn.exists(txids contains _.outPoint.txid)).map(_.txid)
+    if (children forall txids.contains) txids else withDescendants(txids ++ children, among)
+  }
 
   // Older Bitcoin Core says "Transaction already in block chain", newer says "Transaction outputs already in utxo set"
   def isInChain(errorMessage: String): Boolean = {

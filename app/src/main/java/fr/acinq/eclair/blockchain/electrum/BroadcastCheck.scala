@@ -223,8 +223,9 @@ class BroadcastCheck(txs: List[Transaction], sentBefore: Set[String], isNew: Boo
   }
 
   // One who sends a payment waits for this one only, not for a result of a check. Nobody waits for txs of channels
+  // A server may refuse a tx after it was taken as a silent one: this is told too, otherwise coins of a tx which nobody has would stay reserved
   private def reportAnswer(error: Option[Error]): Unit = {
-    if (!isAnswered && !toAll) context.parent ! Answer(txs.head.txid, error)
+    if (!toAll && (!isAnswered || error.isDefined)) context.parent ! Answer(txs.head.txid, error)
     isAnswered = true
     if (error.isDefined) context stop self
   }
@@ -271,6 +272,7 @@ object BroadcastCheck {
   sealed trait Report { def txid: ByteVector32 }
   case class SentTo(txid: ByteVector32, operator: String) extends Report
   // A first server has taken a tx, or it is not known if it has. An error is only given when a tx is not sent, a check is over then
+  // If it was not known at first then an error may come after an answer without it
   case class Answer(txid: ByteVector32, error: Option[Error]) extends Report
   case class Result(txid: ByteVector32, isSeen: Boolean, error: Option[Error]) extends Report
 
