@@ -353,15 +353,16 @@ object Helpers {
       remoteCommits.find(_.txid == tx.txid)
     }
 
-    // HTLCs which we have sent and which are still not resolved in their commit tx: nobody has taken their outputs for good and it is not known how these HTLCs end
-    def pendingOutgoingHtlcs(cs: NormalCommits, published: RemoteCommitPublished): Seq[(UpdateAddHtlc, OutPoint)] = outgoingHtlcOutputs(cs, published.commitTx).filterNot {
-      case (add, outPoint) => cs.postCloseOutgoingResolvedIds.contains(add.id) || published.irrevocablySpent.contains(outPoint)
-    }
+    // An output of our HTLC is one thing and a payment of that HTLC is another one: a payment may be resolved while its output is still there
+    // A preimage resolves every HTLC of its payment, but takes only one output, and a tx which is seen with a preimage may never get into a chain
+    // These are outputs which nobody has taken for good, whatever is known about their payments
+    def openOutgoingHtlcOutputs(cs: NormalCommits, published: RemoteCommitPublished): Seq[(UpdateAddHtlc, OutPoint)] =
+      outgoingHtlcOutputs(cs, published.commitTx).filterNot { case (_, outPoint) => published.irrevocablySpent contains outPoint }
 
     // Same as above, but only for outputs which no tx of ours takes back after a timeout
     def unclaimedOutgoingHtlcs(cs: NormalCommits, published: RemoteCommitPublished): Seq[(UpdateAddHtlc, OutPoint)] = {
       val claimed = published.claimHtlcTimeoutTxs.flatMap(_.txIn).map(_.outPoint).toSet
-      pendingOutgoingHtlcs(cs, published).filterNot { case (_, outPoint) => claimed contains outPoint }
+      openOutgoingHtlcOutputs(cs, published).filterNot { case (_, outPoint) => claimed contains outPoint }
     }
 
     // A tx which takes our HTLC back is not made while its fee is more than that HTLC is worth, so it is made here once fees get lower
@@ -652,9 +653,12 @@ object Helpers {
       remoteCommitPublished.isCommitConfirmed && commitOutputsSpendableByUs.isEmpty
     }
 
-    // An output of our HTLC may have no tx of ours which takes it back, a peer can still take it with a preimage: a channel is not done while such an HTLC is not resolved
-    def isRemoteCommitDone(cs: NormalCommits, remoteCommitPublished: RemoteCommitPublished): Boolean =
-      isRemoteCommitDone(remoteCommitPublished) && pendingOutgoingHtlcs(cs, remoteCommitPublished).isEmpty
+    // An output of our HTLC may have no tx of ours which takes it back, and a peer can still take it with a preimage
+    // A channel is not done while such an output is there, until its payment is resolved and it is too late for anyone to take it within a protocol
+    def isRemoteCommitDone(cs: NormalCommits, remoteCommitPublished: RemoteCommitPublished, tip: Long): Boolean = isRemoteCommitDone(remoteCommitPublished) && {
+      val abandoned = abandonedOutgoingHtlcs(cs, remoteCommitPublished, tip).toSet
+      unclaimedOutgoingHtlcs(cs, remoteCommitPublished).forall { case pair @ (add, _) => cs.postCloseOutgoingResolvedIds.contains(add.id) && abandoned.contains(pair) }
+    }
 
     def isRevokedCommitDone(revokedCommitPublished: RevokedCommitPublished): Boolean = {
       // If one of the tx inputs has been spent, the tx has already been confirmed or a competing tx has been confirmed

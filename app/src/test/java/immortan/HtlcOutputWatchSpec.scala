@@ -12,7 +12,7 @@ import fr.acinq.eclair.channel.Helpers.Closing
 import fr.acinq.eclair.channel._
 import fr.acinq.eclair.transactions.RemoteFulfill
 import fr.acinq.eclair.MilliSatoshi
-import fr.acinq.eclair.wire.{LightningMessage, UpdateAddHtlc}
+import fr.acinq.eclair.wire.{LightningMessage, UpdateAddHtlc, UpdateFulfillHtlc}
 import immortan.crypto.Tools.none
 import immortan.utils.{FeeRates, FeeRatesInfo}
 import org.junit.Assert.{assertEquals, assertTrue}
@@ -255,6 +255,71 @@ class HtlcOutputWatchSpec {
     unrevoked.weSignAndTheyRevoke
     unrevoked.theySignAndWeRevoke
     unrevoked.theirs.localCommit.publishableTxs.commitTx.tx
+  }
+
+  // Their commit tx has two parts of one payment of ours, no tx of ours takes them back since fees are high
+  // This returns a channel which is closing, their commit tx, and for each of our HTLCs its output and their tx which takes it with a preimage
+  def theyPublishCommitTxWithTwoParts: (ChannelNormal, Transaction, Map[UpdateAddHtlc, (OutPoint, Transaction)]) = {
+    val theirCommitTx = weOfferTwoPartsAndBothSign
+    val fulfill = UpdateFulfillHtlc(ourAdd.channelId, ourAdd.id, unrevoked.harness.preimage1)
+    val successTxs = Closing.claimCurrentLocalCommitTxOutputs(unrevoked.theirs.addLocalProposal(fulfill), theirCommitTx, unrevoked.harness.feeConf).htlcSuccessTxs
+    val published = Closing.claimRemoteCommitTxOutputs(unrevoked.ours, unrevoked.ours.remoteCommit, theirCommitTx, highFeeEstimator)
+    assertEquals(Nil, published.claimHtlcTimeoutTxs)
+    assertEquals(2, successTxs.size)
+
+    val chan = makeChannel
+    unrevoked.harness.inChannel(chan process DATA_CLOSING(unrevoked.ours, waitingSince = 0L, remoteCommitPublished = Some(published)))
+    val outputs = for ((add, outPoint) <- Closing.outgoingHtlcOutputs(unrevoked.ours, theirCommitTx)) yield add -> (outPoint, successTxs.find(_.txIn.head.outPoint == outPoint).get)
+    (chan, theirCommitTx, outputs.toMap)
+  }
+
+  @Test
+  def outputOfOtherPartIsTakenBackWhenPeerTakesOnePart: Unit = withWatcher {
+    val (chan, theirCommitTx, outputs) = theyPublishCommitTxWithTwoParts
+    val (Tuple2(_, theirSuccessTx), Tuple2(otherOutPoint, _)) = (outputs(ourAdd), outputs(ourOtherAdd))
+    unrevoked.harness.inChannel(chan process confirmed(theirCommitTx))
+
+    // They take one part with a preimage: a payment is done, and an output of another part is still there
+    unrevoked.harness.inChannel(chan process WatchEventSpent(BITCOIN_OUTPUT_SPENT, theirSuccessTx))
+    assertEquals(Set(ourAdd, ourOtherAdd), fulfilled.map(_.ourAdd).toSet)
+    unrevoked.harness.inChannel(chan process confirmed(theirSuccessTx))
+    assertEquals(Vector.empty, bag.deleted)
+    askedByNow
+
+    // A tx which takes another part back is made once it is worth its fee, a channel is done when that output is taken
+    setFeerate(lowFeerate)
+    unrevoked.harness.inChannel(chan process CurrentBlockCount(400002L))
+    val Vector(timeoutTx) = askedByNow collect { case publish: PublishAsap => publish.tx }
+    assertEquals(otherOutPoint, timeoutTx.txIn.head.outPoint)
+    assertEquals(Vector.empty, bag.deleted)
+
+    unrevoked.harness.inChannel(chan process confirmed(timeoutTx))
+    assertEquals(Vector(ourAdd.channelId), bag.deleted)
+    // A payment is not failed after its preimage is known
+    assertEquals(Vector.empty, failed)
+  }
+
+  @Test
+  def channelIsDoneOnceOutputOfResolvedHtlcStaysLongAfterTimeout: Unit = withWatcher {
+    val (chan, theirCommitTx, _, theirSuccessTx) = theyPublishCommitTx
+    val lastBlock = ourAdd.cltvExpiry.underlying + LNParams.blocksPerDay
+    unrevoked.harness.inChannel(chan process confirmed(theirCommitTx))
+
+    // Their tx with a preimage is seen and never gets into a block: a payment is done, and its output stays where it is
+    unrevoked.harness.inChannel(chan process WatchEventSpent(BITCOIN_OUTPUT_SPENT, theirSuccessTx))
+    assertEquals(Vector(RemoteFulfill(ourAdd, unrevoked.harness.preimage1)), fulfilled)
+    askedByNow
+
+    LNParams.blockCount.set(lastBlock)
+    unrevoked.harness.inChannel(chan process CurrentBlockCount(lastBlock))
+    assertEquals(Vector.empty, bag.deleted)
+
+    // It is given up by time alone, a server is not asked about an output whose payment is resolved
+    LNParams.blockCount.set(lastBlock + 1L)
+    unrevoked.harness.inChannel(chan process CurrentBlockCount(lastBlock + 1L))
+    assertEquals(Vector.empty, askedByNow collect { case request: ScriptHashListUnspent => request })
+    assertEquals(Vector(ourAdd.channelId), bag.deleted)
+    assertEquals(Vector.empty, failed)
   }
 
   @Test
