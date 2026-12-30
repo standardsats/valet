@@ -28,7 +28,7 @@
 
             <com.ornach.nobobutton.NoboButton
                 app:nb_text="@string/setup_restore_existing"
-                android:layout_marginTop="@dimen/large_button_margin"
+                android:layout_marginTop="@dimen/setup_option_margin"
                 android:id="@+id/restoreOptionsButton"
                 android:onClick="showRestoreOptions"
                 style="@style/GrayButton"/>
@@ -41,7 +41,7 @@
                 <!-- backup file + recovery phrase -->
 
                 <com.ornach.nobobutton.NoboButton
-                    android:layout_marginTop="@dimen/large_button_margin"
+                    android:layout_marginTop="@dimen/setup_option_margin"
                     app:nb_text="@string/setup_backup_file"
                     android:onClick="useBackupFile"
                     style="@style/GrayButton"/>
@@ -54,7 +54,7 @@
                 <!-- recovery phrase only -->
 
                 <com.ornach.nobobutton.NoboButton
-                    android:layout_marginTop="@dimen/large_button_margin"
+                    android:layout_marginTop="@dimen/setup_option_margin"
                     app:nb_text="@string/setup_recovery_phrase"
                     android:onClick="useRecoveryPhrase"
                     style="@style/GrayButton"/>
@@ -71,10 +71,13 @@
             android:id="@+id/networkSetup"
             style="@style/StandardLinearLayout">
 
+            <!-- Sections are further apart than options inside of a section, 15dp more come from a padding above -->
+
             <TextView
+                style="@style/XMarginFillingView"
+                android:layout_marginTop="20dp"
                 android:text="@string/network_setup_title"
-                style="@style/Emphasized"
-                android:layout_marginStart="15dp"/>
+                android:textSize="@dimen/header_size"/>
         </LinearLayout>
     </LinearLayout>
 </ScrollView>

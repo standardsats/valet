@@ -3,8 +3,10 @@ package finance.valet
 import android.app.{Activity, PendingIntent}
 import android.content.{DialogInterface, Intent}
 import android.net.Uri
-import android.os.Bundle
-import android.view.{View, WindowManager}
+import android.os.{Build, Bundle}
+import android.text.InputType
+import android.view.inputmethod.EditorInfo
+import android.view.{View, ViewGroup, WindowManager}
 import android.widget.{ArrayAdapter, LinearLayout}
 import androidx.appcompat.app.AlertDialog
 import androidx.transition.TransitionManager
@@ -108,8 +110,13 @@ class SetupActivity extends BaseActivity { me =>
     }
   }
 
+  // Only our own uri is taken from a saved state. An open scanner sheet is saved there, too, but it has no empty constructor and trying to restore it is a crash.
+  override def onCreate(savedActivityState: Bundle): Unit = {
+    pendingItemUri = Option(savedActivityState).flatMap(state => Option(state getString PENDING_ITEM_URI)).map(Uri.parse)
+    super.onCreate(null)
+  }
+
   override def START(s: Bundle): Unit = {
-    pendingItemUri = Option(s).flatMap(state => Option(state getString PENDING_ITEM_URI)).map(Uri.parse)
     setContentView(R.layout.activity_setup)
     networkSetup.addView(enforceTor.view)
     networkSetup.addView(electrum.view)
@@ -255,17 +262,43 @@ class SetupActivity extends BaseActivity { me =>
 
   def useRecoveryPhrase(view: View): Unit = showMnemonicPopup(R.string.action_recovery_phrase_title)(restoreWithMnemonics)
 
+  // Suggested words are shown in a window of its own which does not get flags of a dialog, so a screen recording would have what is typed.
+  // A list asks for its first view before that window is there, and gets attached to it before anything is drawn.
+  private class SecureWordAdapter extends ArrayAdapter[String](me, android.R.layout.simple_list_item_1, englishWordList) {
+    private[this] var securedList: ViewGroup = _
+
+    override def getView(position: Int, convertView: View, parent: ViewGroup): View = {
+      if (parent != securedList) {
+        securedList = parent
+        if (parent.isAttachedToWindow) secureWindow(parent)
+        parent addOnAttachStateChangeListener new View.OnAttachStateChangeListener {
+          override def onViewAttachedToWindow(list: View): Unit = secureWindow(list)
+          override def onViewDetachedFromWindow(list: View): Unit = none
+        }
+      }
+
+      super.getView(position, convertView, parent)
+    }
+
+    private def secureWindow(list: View): Unit = list.getRootView.getLayoutParams match {
+      case params: WindowManager.LayoutParams =>
+        params.flags |= WindowManager.LayoutParams.FLAG_SECURE
+        getWindowManager.updateViewLayout(list.getRootView, params)
+      case _ =>
+    }
+  }
+
   def showMnemonicPopup(title: Int)(onMnemonic: List[String] => Unit): Unit = {
     val mnemonicWrap = getLayoutInflater.inflate(R.layout.frag_mnemonic, null).asInstanceOf[LinearLayout]
     val recoveryPhrase = mnemonicWrap.findViewById(R.id.recoveryPhrase).asInstanceOf[com.hootsuite.nachos.NachoTextView]
     recoveryPhrase.addChipTerminator(' ', com.hootsuite.nachos.terminator.ChipTerminatorHandler.BEHAVIOR_CHIPIFY_TO_TERMINATOR)
     recoveryPhrase.addChipTerminator(',', com.hootsuite.nachos.terminator.ChipTerminatorHandler.BEHAVIOR_CHIPIFY_TO_TERMINATOR)
     recoveryPhrase.addChipTerminator('\n', com.hootsuite.nachos.terminator.ChipTerminatorHandler.BEHAVIOR_CHIPIFY_TO_TERMINATOR)
-    recoveryPhrase setAdapter new ArrayAdapter(me, android.R.layout.simple_list_item_1, englishWordList)
-    // appcompat's own resource (#ff5a595b). It used to resolve through the app's R class
-    // because library resources were merged into it; AGP 8 turns that off, so it has to
-    // be addressed in appcompat's namespace. The framework's copy is private, not public.
-    recoveryPhrase setDropDownBackgroundResource androidx.appcompat.R.color.button_material_dark
+    recoveryPhrase setAdapter new SecureWordAdapter
+    // Same reasons as in makeSensitive, but a single line password field from there can not have chips
+    recoveryPhrase.setRawInputType(recoveryPhrase.getInputType | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS)
+    recoveryPhrase.setImeOptions(recoveryPhrase.getImeOptions | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) recoveryPhrase.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO)
 
     def getMnemonicList: List[String] = {
       val mnemonic = recoveryPhrase.getText.toString.toLowerCase.trim
@@ -287,12 +320,19 @@ class SetupActivity extends BaseActivity { me =>
     def scanSeedQr: Unit = callScanner(new sheets.SeedQrBottomSheet(me, englishWordList, words => recoveryPhrase.setText(words.asJava)))
 
     val builder = titleBodyAsViewBuilder(getString(title).asDefView, mnemonicWrap)
-    val alert = mkCheckFormNeutral(proceed, none, _ => scanSeedQr, builder, R.string.dialog_ok, R.string.dialog_cancel, R.string.action_scan_seedqr)
-    alert.getWindow.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-    updatePopupButton(getPositiveButton(alert), isEnabled = false)
+    // Buttons are a part of a body here, same as when a transaction is confirmed
+    val alert = mkCheckForm(none, none, builder, okRes = -1, noRes = -1, hasSecrets = true)
+    val buttonsView = new ChainButtonsView(mnemonicWrap)
+
+    buttonsView.chainEditButton setDrawableResource R.drawable.outline_qr_code_scanner_20_24
+    buttonsView.chainEditButton setContentDescription getString(R.string.action_scan_seedqr)
+    buttonsView.chainEditButton setOnClickListener onButtonTap(scanSeedQr)
+    buttonsView.chainCancelButton setOnClickListener onButtonTap(alert.dismiss)
+    buttonsView.chainNextButton setOnClickListener onButtonTap(proceed(alert))
+    buttonsView.chainNextButton setEnabled false
 
     recoveryPhrase addTextChangedListener onTextChange { _ =>
-      updatePopupButton(getPositiveButton(alert), getMnemonicList.size > 11)
+      buttonsView.chainNextButton setEnabled getMnemonicList.size > 11
     }
   }
 }

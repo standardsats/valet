@@ -8,8 +8,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- **SeedQR import**: *Scan SeedQR* in the recovery phrase dialog fills in a
-  12-word phrase from a standard or compact SeedQR, for both restore
+- **SeedQR import**: a QR code button in the recovery phrase dialog fills in
+  a 12-word phrase from a standard or compact SeedQR, for both restore
   options. The words are shown for review before the wallet is restored
   (#70).
 
@@ -22,6 +22,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Screenshots and recent-apps previews are blocked while a recovery phrase
   is being typed or scanned.
+- Keyboards and autofill services are told not to learn or save a recovery
+  phrase which is being typed.
 
 ## [5.4.0] — Unreleased (versionCode 117 mainnet, 116 testnets)
 

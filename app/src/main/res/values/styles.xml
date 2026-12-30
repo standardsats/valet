@@ -184,7 +184,9 @@
     <style name="DefaultChipSuggestionTextView">
         <item name="chipVerticalSpacing">6dp</item>
         <item name="chipHorizontalSpacing">4dp</item>
-        <item name="chipBackground">@color/colorAccent</item>
+        <item name="chipCornerRadius">@dimen/corner_radius</item>
+        <item name="chipBackground">@color/bg</item>
+        <item name="chipTextColor">@color/text</item>
         <item name="android:inputType">textMultiLine|textVisiblePassword</item>
         <item name="android:completionThreshold">1</item>
         <item name="chipTextSize">18sp</item>
