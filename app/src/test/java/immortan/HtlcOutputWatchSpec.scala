@@ -31,10 +31,12 @@ class HtlcOutputWatchSpec {
   var stored = Option.empty[PersistentChannelData]
   var fulfilled = Vector.empty[RemoteFulfill]
   var failed = Vector.empty[UpdateAddHtlc]
+  // How many times a preimage can not be stored, a database may be out of space for example
+  var failingWrites = 0
 
   val listener: ChannelListener = new ChannelListener {
     override def addRejectedLocally(reason: LocalReject): Unit = failed :+= reason.localAdd
-    override def fulfillReceived(fulfill: RemoteFulfill): Unit = fulfilled :+= fulfill
+    override def fulfillReceived(fulfill: RemoteFulfill): Unit = if (failingWrites > 0) { failingWrites -= 1; throw new RuntimeException("A preimage is not stored") } else fulfilled :+= fulfill
   }
 
   def setFeerate(feerate: FeeratePerKw): Unit = {
@@ -221,5 +223,24 @@ class HtlcOutputWatchSpec {
     assertEquals(Vector(ourAdd.channelId), bag.deleted)
     assertEquals(Set.empty, allOutgoing(chan))
     assertEquals(Vector(ourAdd), failed)
+  }
+
+  @Test
+  def txIsWatchedOnlyOncePreimageIsStored: Unit = withWatcher {
+    val (chan, theirCommitTx, _, theirSuccessTx) = theyPublishCommitTx
+    unrevoked.harness.inChannel(chan process confirmed(theirCommitTx))
+    askedByNow
+
+    // A preimage can not be stored: a channel must not get to know that their tx is confirmed, it would be removed with no preimage left
+    failingWrites = 1
+    unrevoked.harness.inChannel(chan process WatchEventSpent(BITCOIN_OUTPUT_SPENT, theirSuccessTx))
+    assertEquals(Vector.empty, askedByNow collect { case watch: WatchConfirmed => watch.txId })
+    assertEquals(Set(ourAdd), allOutgoing(chan))
+    assertEquals(Vector.empty, fulfilled)
+
+    // A watcher tells about their tx once again when it gets into a block
+    unrevoked.harness.inChannel(chan process WatchEventSpent(BITCOIN_OUTPUT_SPENT, theirSuccessTx))
+    assertEquals(Vector(theirSuccessTx.txid), askedByNow collect { case watch: WatchConfirmed => watch.txId })
+    assertEquals(Vector(RemoteFulfill(ourAdd, unrevoked.harness.preimage1)), fulfilled)
   }
 }

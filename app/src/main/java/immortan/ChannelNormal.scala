@@ -612,9 +612,6 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
 
 
       case (closing: DATA_CLOSING, WatchEventSpent(BITCOIN_OUTPUT_SPENT, tx), CLOSING) =>
-        // An output in local/remote/revoked commit was spent, add it to irrevocably spent once confirmed
-        // What is done then can not be undone: a payment is failed, a channel is removed. A block may still be replaced by one which has another tx instead, so one confirmation is not enough
-        LNParams.chainWallets.watcher ! WatchConfirmed(receiver, tx, event = BITCOIN_TX_CONFIRMED(tx), minDepth = LNParams.minDepthBlocks)
         // Peer might have just used a preimage on chain to claim our timeout HTLCs UTXO: consider a payment sent then
         val remoteFulfills = Closing.extractPreimages(closing.commitments, tx).map(RemoteFulfill.tupled)
         val settledOutgoingHtlcIds = remoteFulfills.map(_.ourAdd.id)
@@ -632,6 +629,11 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
         val closing1 = closing.modify(_.commitments.postCloseOutgoingResolvedIds).using(_ ++ settledOutgoingHtlcIds)
         // An HTLC which is settled is not followed any more, so its preimage is stored before that: an app may be stopped right after a channel is stored
         remoteFulfills foreach events.fulfillReceived
+        // An output in local/remote/revoked commit was spent, add it to irrevocably spent once confirmed
+        // What is done then can not be undone: a payment is failed, a channel is removed. A block may still be replaced by one which has another tx instead, so one confirmation is not enough
+        // This is asked for only once a preimage is stored: a channel whose tx gets confirmed may be removed, and a preimage which is not stored by then is lost with it
+        // It is asked for before a channel is stored: a tx which is in a chain already is not reported once again if that fails
+        LNParams.chainWallets.watcher ! WatchConfirmed(receiver, tx, event = BITCOIN_TX_CONFIRMED(tx), minDepth = LNParams.minDepthBlocks)
         StoreBecomeSend(closing1.copy(revokedCommitPublished = rev1), CLOSING)
         // There will be no state update
         events.notifyResolvers
