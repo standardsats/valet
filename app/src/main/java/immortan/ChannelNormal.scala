@@ -128,7 +128,12 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
 
       case (null, init: INPUT_INIT_FUNDEE, -1) =>
         // A channel of a type which we do not take is declined right away, before anything is accepted
-        Helpers.validateChannelType(init.theirOpen.temporaryChannelId, init.theirOpen.channelType_opt, init.channelFeatures)
+        // A peer is told why: it gets no reply to its offer otherwise, and waits for one
+        for (reason <- Try(Helpers.validateChannelType(init.theirOpen.temporaryChannelId, init.theirOpen.channelType_opt, init.channelFeatures)).failed) {
+          SEND(Fail(init.theirOpen.temporaryChannelId, "A declined peer offered unsafe channel type"))
+          throw reason
+        }
+
         val ChannelKeys(_, _, fundingKey, revocationKey, _, delayedPaymentKey, htlcKey) = init.localParams.keys
         // Echo back the funder's channel type (BOLT 2: fundee MUST set channel_type to the same value
         // as in open_channel, so the funder's validateParamsFunder check doesn't reject our accept_channel).

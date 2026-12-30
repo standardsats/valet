@@ -9,8 +9,8 @@ import fr.acinq.eclair.channel._
 import fr.acinq.eclair.crypto.ShaChain
 import fr.acinq.eclair.transactions.Transactions.{DefaultCommitmentFormat, InputInfo, PlaceHolderSig, ZeroFeeHtlcTxAnchorOutputsCommitmentFormat}
 import fr.acinq.eclair.transactions.{CommitmentSpec, IncomingHtlc, OutgoingHtlc}
-import fr.acinq.eclair.wire.{NodeAddress, OnionRoutingPacket, UpdateAddHtlc, UpdateFulfillHtlc}
-import immortan.{LNParams, RemoteNodeInfo}
+import fr.acinq.eclair.wire._
+import immortan.{ChannelNormal, LNParams, RemoteNodeInfo}
 import org.junit.Assert.{assertEquals, assertFalse, assertTrue}
 import org.junit.Test
 import scodec.bits.ByteVector
@@ -81,4 +81,49 @@ class ZeroFeeHtlcTxSpec {
     val pickedAnchors = ChannelFeatures.pickChannelFeatures(ours, theirs, Some(ChannelTypes.AnchorOutputs))
     Helpers.validateChannelType(ByteVector32.Zeroes, Some(ChannelTypes.AnchorOutputs), pickedAnchors)
   }
+
+  // A peer offers a channel of a given type: this returns what a peer gets back, a result of handling an offer, and a state of our channel after that
+  def replyToOffer(channelType: ChannelType): (Vector[LightningMessage], Try[Unit], Int) = {
+    val theirs: Features[InitFeature] = Features(Features.StaticRemoteKey -> FeatureSupport.Optional, Features.AnchorOutputs -> FeatureSupport.Optional,
+      Features.AnchorOutputsZeroFeeHtlcTx -> FeatureSupport.Optional, Features.ChannelType -> FeatureSupport.Optional)
+
+    val open = OpenChannel(Block.RegtestGenesisBlock.hash, channelId, fundingSatoshis = Satoshi(1000000L), pushMsat = MilliSatoshi(0L), remoteParams.dustLimit, remoteParams.maxHtlcValueInFlightMsat,
+      remoteParams.channelReserve, remoteParams.htlcMinimum, FeeratePerKw(Satoshi(2500L)), remoteParams.toSelfDelay, remoteParams.maxAcceptedHtlcs, remoteParams.fundingPubKey, remoteParams.revocationBasepoint,
+      remoteParams.paymentBasepoint, remoteParams.delayedPaymentBasepoint, remoteParams.htlcBasepoint, key(30).publicKey, channelFlags = 0, TlvStream[OpenChannelTlv](ChannelTlv.ChannelTypeTlv(channelType)))
+
+    var sent = Vector.empty[LightningMessage]
+    val chan = new ChannelNormal(null) {
+      def SEND(messages: LightningMessage*): Unit = sent ++= messages
+      def STORE(data1: PersistentChannelData): PersistentChannelData = data1
+    }
+
+    val picked = ChannelFeatures.pickChannelFeatures(LNParams.createInit.features, theirs, open.channelType_opt)
+    val info = RemoteNodeInfo(key(40).publicKey, NodeAddress.unresolved(9735, 127, 0, 0, 1), "peer")
+    val result = Try(chan doProcess INPUT_INIT_FUNDEE(info, localParams.copy(isFunder = false), Init(theirs), picked, open))
+    (sent, result, chan.state)
+  }
+
+  @Test
+  def peerIsToldWhyItsChannelIsDeclined: Unit = {
+    val unknownType = ChannelTypes.UnsupportedChannelType(Features(Features.StaticRemoteKey -> FeatureSupport.Mandatory, Features.Wumbo -> FeatureSupport.Mandatory))
+
+    for (channelType <- ChannelTypes.AnchorOutputsZeroFeeHtlcTx :: unknownType :: Nil) {
+      val (sent, result, state) = replyToOffer(channelType)
+      // An error is the only message, it has an id of their offer and tells why it is declined
+      assertEquals(Vector(Fail(channelId, "A declined peer offered unsafe channel type")), sent)
+      assertTrue(LightningMessageCodecs.lightningMessageCodec.encode(sent.head).isSuccessful)
+      // This is what a user is told about, and a channel goes no further
+      assertEquals(Some(InvalidChannelType(channelId, channelType)), result.failed.toOption)
+      assertEquals(-1, state)
+    }
+  }
+
+  @Test
+  def channelOfOtherTypeIsAccepted: Unit =
+    for (channelType <- ChannelTypes.AnchorOutputs :: ChannelTypes.StaticRemoteKeyOnly :: Nil) {
+      val (sent, result, _) = replyToOffer(channelType)
+      assertTrue(s"$channelType: $result", result.isSuccess)
+      assertEquals(Vector(Some(channelType)), sent.collect { case accept: AcceptChannel => accept.tlvStream.get[ChannelTlv.ChannelTypeTlv].map(_.channelType) })
+      assertEquals(1, sent.size)
+    }
 }
