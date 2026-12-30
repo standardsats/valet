@@ -106,6 +106,17 @@ class HtlcOutputWatchSpec {
   }
 
   @Test
+  def closedChannelWaitsForEnoughConfirmations: Unit = withWatcher {
+    val (chan, theirCommitTx, _, theirSuccessTx) = theyPublishCommitTx
+    unrevoked.harness.inChannel(chan process WatchEventSpent(BITCOIN_OUTPUT_SPENT, theirSuccessTx))
+    val depths = askedByNow.collect { case watch: WatchConfirmed => watch.txId -> watch.minDepth }.toMap
+
+    // A channel fails a payment and gets removed once such a tx is confirmed, a block which may still be replaced is not enough for that
+    assertTrue(Set(theirCommitTx.txid, theirSuccessTx.txid) subsetOf depths.keySet)
+    assertEquals(Set(LNParams.minDepthBlocks.toLong), depths.values.toSet)
+  }
+
+  @Test
   def channelStaysWhileOutputOfOurHtlcIsNotTaken: Unit = withWatcher {
     val (chan, theirCommitTx, outPoint, theirSuccessTx) = theyPublishCommitTx
     unrevoked.harness.inChannel(chan process confirmed(theirCommitTx))
