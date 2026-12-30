@@ -661,11 +661,12 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
         val closing2 = closing1.modify(_.commitments.postCloseOutgoingResolvedIds).using(_ ++ settledOutgoingHtlcIds)
 
         val isClosed: Boolean =
-          closing1.mutualClosePublished.contains(event.txConfirmedAt.tx) || lcp1Opt.exists(Closing.isLocalCommitDone) || isRemoteCommitDone(closing2) ||
+          closing1.mutualClosePublished.contains(event.txConfirmedAt.tx) || lcp1Opt.exists(Closing.isLocalCommitDone) || isRemoteCommitDone(closing2, LNParams.blockCount.get) ||
             revCp1Opt.exists(Closing.isRevokedCommitDone) || fcp1Opt.exists(Closing.isRemoteCommitDone)
 
         StoreBecomeSend(closing2, CLOSING)
-        for (add <- overRiddenHtlcs ++ timedOutHtlcs) events addRejectedLocally InPrincipleNotSendable(localAdd = add)
+        // An HTLC whose payment is resolved already is not failed here: a preimage of one part of a payment resolves its other parts too, and their outputs may be taken back later
+        for (add <- overRiddenHtlcs ++ timedOutHtlcs if !closing.commitments.postCloseOutgoingResolvedIds.contains(add.id)) events addRejectedLocally InPrincipleNotSendable(localAdd = add)
 
         Helpers.chainFeePaid(event.txConfirmedAt.tx, closing1).foreach { chainFee =>
           // This happens when we get a confimed (mutual or commit)-as-funder/timeout/success tx
@@ -697,10 +698,15 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
 
         // An output which is still not worth a fee long after a timeout is given up, but only once a server tells that it is still there
         // A tx which takes it may be in a chain and unknown to us yet: this is so right after an app is started or gets its connection back
-        for (rcp <- remoteCommitsPublished(closing1); (_, outPoint) <- Closing.abandonedOutgoingHtlcs(closing1.commitments, rcp, tip)) {
+        val abandoned = for (rcp <- remoteCommitsPublished(closing1); (add, outPoint) <- Closing.abandonedOutgoingHtlcs(closing1.commitments, rcp, tip)) yield (rcp, add, outPoint)
+
+        for ((rcp, add, outPoint) <- abandoned if !closing1.commitments.postCloseOutgoingResolvedIds.contains(add.id)) {
           val scriptHash = ElectrumClient.computeScriptHash(rcp.commitTx.txOut(outPoint.index.toInt).publicKeyScript)
           LNParams.chainWallets.pool.tell(ElectrumClient.ScriptHashListUnspent(scriptHash), receiver)
         }
+
+        // An output whose payment is resolved is given up by time alone: no tx tells about that, so it is checked here if a channel is done
+        if (abandoned.nonEmpty && isRemoteCommitDone(closing1, tip)) removeFromDb(closing1)
 
 
       case (closing: DATA_CLOSING, ElectrumClient.ScriptHashListUnspentResponse(_, unspents), CLOSING) =>
@@ -709,7 +715,7 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
         val abandonedHtlcs = for {
           rcp <- remoteCommitsPublished(closing)
           (add, outPoint) <- Closing.abandonedOutgoingHtlcs(closing.commitments, rcp, LNParams.blockCount.get)
-          if unspentOutPoints.contains(outPoint)
+          if unspentOutPoints.contains(outPoint) && !closing.commitments.postCloseOutgoingResolvedIds.contains(add.id)
         } yield add
 
         if (abandonedHtlcs.nonEmpty) {
@@ -720,7 +726,7 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
           for (add <- abandonedHtlcs) events addRejectedLocally InPrincipleNotSendable(localAdd = add)
           // An amount of an HTLC stays in an output which we do not take, record it as loss
           bag.db txWrap { for (add <- abandonedHtlcs) bag.addChannelTxFee(add.amountMsat.truncateToSatoshi, add.paymentHash.toHex + add.id, ChannelTxFeesTable.TAG_DUSTY_HTLC) }
-          if (isRemoteCommitDone(closing1)) removeFromDb(closing1)
+          if (isRemoteCommitDone(closing1, LNParams.blockCount.get)) removeFromDb(closing1)
         }
 
 
@@ -954,7 +960,7 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
 
   private def remoteCommitsPublished(closing: DATA_CLOSING): List[RemoteCommitPublished] = closing.remoteCommitPublished.toList ++ closing.nextRemoteCommitPublished
 
-  private def isRemoteCommitDone(closing: DATA_CLOSING): Boolean = remoteCommitsPublished(closing).exists(Closing.isRemoteCommitDone(closing.commitments, _))
+  private def isRemoteCommitDone(closing: DATA_CLOSING, tip: Long): Boolean = remoteCommitsPublished(closing).exists(Closing.isRemoteCommitDone(closing.commitments, _, tip))
 
   private def removeFromDb(data1: HasNormalCommitments): Unit = bag.db txWrap {
     // We only remove a channel from db here, it will disapper on next restart
