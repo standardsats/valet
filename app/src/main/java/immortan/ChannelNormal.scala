@@ -716,6 +716,9 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
       // RESTORING FROM STORED DATA
 
       case (null, data1: DATA_CLOSING, -1) =>
+        // A tx which was seen may never get into a chain: another one may take a funding output in its place, and a revoked commit tx of a peer is one of those
+        // A watcher of an app which is started knows nothing of that output, so it is watched once again until one of commit txs is confirmed
+        if (Closing.isClosingTypeAlreadyKnown(data1).isEmpty) watchConfirmedSpent(data1.commitments, watchConfirmed = false, watchSpent = true)
         data1.mutualClosePublished.foreach(doPublish)
         data1.localCommitPublished.foreach(doPublish)
         for (rcp <- data1.remoteCommitPublished) doPublish(rcp, data1.commitments)
