@@ -336,4 +336,53 @@ class HtlcOutputWatchSpec {
     // A smaller part is not failed when a tx which takes a larger part back is confirmed: a peer can still take it with a preimage
     assertEquals((Set(ourOtherAdd), false), Closing.timedoutHtlcs(unrevoked.ours, unrevoked.ours.remoteCommit, published, timeoutTx))
   }
+
+  @Test
+  def timeoutTxWhichWasMadeStaysWhenClaimsAreMadeAgain: Unit = {
+    unrevoked.weOfferAndBothSign
+    val (theirCommitTx, _) = unrevoked.theirTxs(unrevoked.harness.preimage1)
+    val Seq(Tuple2(_, outPoint)) = Closing.outgoingHtlcOutputs(unrevoked.ours, theirCommitTx)
+    val published = Closing.claimRemoteCommitTxOutputs(unrevoked.ours, unrevoked.ours.remoteCommit, theirCommitTx, unrevoked.harness.fixture.feeEstimator)
+    val recomputed = Closing.claimRemoteCommitTxOutputs(unrevoked.ours, unrevoked.ours.remoteCommit, theirCommitTx, unrevoked.harness.fixture.higherFeeEstimator)
+    val (List(timeoutTx), List(otherTimeoutTx)) = (published.claimHtlcTimeoutTxs, recomputed.claimHtlcTimeoutTxs)
+    assertEquals(List(outPoint, outPoint), List(timeoutTx, otherTimeoutTx).map(_.txIn.head.outPoint))
+    assertTrue(timeoutTx.txid != otherTimeoutTx.txid)
+
+    // The first one may be in a chain already, and it is what a channel waits for
+    assertEquals(List(timeoutTx), Closing.withNewHtlcClaims(published, recomputed).claimHtlcTimeoutTxs)
+    // A tx is added for an output which had none
+    assertEquals(List(otherTimeoutTx), Closing.withNewHtlcClaims(published.copy(claimHtlcTimeoutTxs = Nil), recomputed).claimHtlcTimeoutTxs)
+  }
+
+  @Test
+  def confirmedTxsOfOurCommitTxStayWhenPreimageComesLate: Unit = withWatcher {
+    // They offer an HTLC and both sides sign it, then we publish our commit tx: a preimage is not known yet
+    val theirAdd = unrevoked.harness.fixture.add(0L, MilliSatoshi(70000000L), unrevoked.harness.preimage2)
+    unrevoked.theirs = unrevoked.theirs.addLocalProposal(theirAdd).copy(localNextHtlcId = unrevoked.theirs.localNextHtlcId + 1)
+    unrevoked.ours = unrevoked.ours.receiveAdd(theirAdd)
+    unrevoked.theySignAndWeRevoke
+    unrevoked.weSignAndTheyRevoke
+
+    val ourCommitTx = unrevoked.ours.localCommit.publishableTxs.commitTx.tx
+    val published = Closing.claimCurrentLocalCommitTxOutputs(unrevoked.ours, ourCommitTx, unrevoked.harness.feeConf)
+    val Some(mainTx) = published.claimMainDelayedOutputTx
+    assertEquals(Nil, published.htlcSuccessTxs)
+
+    val chan = makeChannel
+    unrevoked.harness.inChannel(chan process DATA_CLOSING(unrevoked.ours, waitingSince = 0L, localCommitPublished = Some(published)))
+    unrevoked.harness.inChannel(chan process confirmed(ourCommitTx))
+    unrevoked.harness.inChannel(chan process confirmed(mainTx))
+
+    // A preimage comes when both txs are deep in a chain, and a feerate is not what it was
+    setFeerate(FeeratePerKw(Satoshi(5000L)))
+    unrevoked.harness.inChannel(chan process CMD_FULFILL_HTLC(unrevoked.harness.preimage2, theirAdd))
+    val Some(published1) = chan.data.asInstanceOf[DATA_CLOSING].localCommitPublished
+    assertEquals(1, published1.htlcSuccessTxs.size)
+    assertEquals(1, published1.claimHtlcDelayedTxs.size)
+
+    // A tx which has taken our main output is the same, and what is confirmed is still known: a channel would wait for another tx forever otherwise
+    assertEquals(Some(mainTx), published1.claimMainDelayedOutputTx)
+    assertTrue(published1.isCommitConfirmed)
+    assertTrue(published1.isIrrevocablySpent(mainTx))
+  }
 }
