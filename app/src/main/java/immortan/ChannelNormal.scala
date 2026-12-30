@@ -585,7 +585,8 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
 
       case (closing: DATA_CLOSING, WatchEventSpent(BITCOIN_OUTPUT_SPENT, tx), CLOSING) =>
         // An output in local/remote/revoked commit was spent, add it to irrevocably spent once confirmed
-        LNParams.chainWallets.watcher ! WatchConfirmed(receiver, tx, event = BITCOIN_TX_CONFIRMED(tx), minDepth = 1L)
+        // What is done then can not be undone: a payment is failed, a channel is removed. A block may still be replaced by one which has another tx instead, so one confirmation is not enough
+        LNParams.chainWallets.watcher ! WatchConfirmed(receiver, tx, event = BITCOIN_TX_CONFIRMED(tx), minDepth = LNParams.minDepthBlocks)
         // Peer might have just used a preimage on chain to claim our timeout HTLCs UTXO: consider a payment sent then
         val remoteFulfills = Closing.extractPreimages(closing.commitments, tx).map(RemoteFulfill.tupled)
         val settledOutgoingHtlcIds = remoteFulfills.map(_.ourAdd.id)
@@ -879,7 +880,7 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
   // Publish handlers
 
   private def doPublish(closingTx: Transaction): Unit = {
-    LNParams.chainWallets.watcher ! WatchConfirmed(receiver, closingTx, BITCOIN_TX_CONFIRMED(closingTx), minDepth = 1L)
+    LNParams.chainWallets.watcher ! WatchConfirmed(receiver, closingTx, BITCOIN_TX_CONFIRMED(closingTx), minDepth = LNParams.minDepthBlocks)
     LNParams.chainWallets.watcher ! PublishAsap(closingTx)
   }
 
@@ -889,7 +890,7 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
   // Watch utxos only we can spend to get basically resolved
   private def watchConfirmedIfNeeded(txes: Iterable[Transaction], fcc: ForceCloseCommitPublished): Unit =
     txes.filterNot(fcc.isIrrevocablySpent).map(BITCOIN_TX_CONFIRMED).foreach { replyEvent =>
-      LNParams.chainWallets.watcher ! WatchConfirmed(receiver, replyEvent.tx, replyEvent, minDepth = 1L)
+      LNParams.chainWallets.watcher ! WatchConfirmed(receiver, replyEvent.tx, replyEvent, minDepth = LNParams.minDepthBlocks)
     }
 
   // Watch utxos that both we and peer can spend to get triggered (spent, but not confirmed yet)
