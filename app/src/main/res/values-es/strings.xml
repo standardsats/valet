@@ -195,6 +195,12 @@
 
     <string name="tx_state_confs">profundidad %1$s de %2$s</string>
     <string name="tx_state_double_spent">fallido</string>
+    <string name="tx_state_checking">comprobando</string>
+    <string name="tx_state_not_seen">aún no vista</string>
+    <string name="tx_state_seen">vista por la red</string>
+    <string name="tx_send_again">Enviar de nuevo</string>
+    <string name="tx_not_seen_explain">Otros servidores aún no tienen esta transacción: %1$s\n\nSus monedas quedan reservadas, así que un nuevo pago solo usa otras monedas. La billetera la busca y la envía de nuevo cada vez que se conecta. También puede tocar Enviar de nuevo en la transacción.</string>
+    <string name="tx_not_seen_reason">Un servidor dice: %1$s</string>
 
     <string name="popup_retry">Reintentar pago</string>
     <string name="popup_view_invoice">Ver factura</string>
@@ -486,6 +492,8 @@
     <string name="dialog_send_btc_pending_unknown_clear">Ya revisé el estado, permitir reintento</string>
     <string name="dialog_send_btc_pending_unknown_clear_notice">Borrar este bloqueo no cancela ninguna transacción. Confirme solo después de revisar el estado de la transacción.</string>
     <string name="dialog_send_btc_store_warning">No se pudo actualizar de forma segura el estado local de difusión pendiente: %1$s</string>
+    <string name="dialog_send_btc_paid_unseen">Hay un pago anterior a la misma dirección que otros servidores aún no tienen:\n%1$s\n\nTodavía puede confirmarse, así que si paga de nuevo el destinatario puede cobrar dos veces.</string>
+    <string name="dialog_send_btc_pay_again">Pagar de nuevo</string>
     <string name="dialog_send_btc_min_relay_required_total">Tarifa TOTAL mínima informada por el servidor para este candidato rechazado: %1$s sat</string>
     <string name="dialog_send_btc_review_fee">Revisar comisión</string>
     <string name="dialog_send_btc_review_changed">Los detalles de la transacción cambiaron. Revise el borrador antes de enviar.</string>

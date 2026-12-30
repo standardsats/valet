@@ -199,6 +199,12 @@
 
     <string name="tx_state_confs">%1$s из %2$s</string>
     <string name="tx_state_double_spent">сбой</string>
+    <string name="tx_state_checking">проверяем</string>
+    <string name="tx_state_not_seen">пока не видна</string>
+    <string name="tx_state_seen">видна в сети</string>
+    <string name="tx_send_again">Отправить снова</string>
+    <string name="tx_not_seen_explain">На других серверах этой транзакции пока нет: %1$s\n\nЕё монеты остаются в резерве, поэтому новый платёж использует только другие монеты. Кошелёк ищет её и отправляет снова при каждом подключении. Также можно нажать «Отправить снова» в самой транзакции.</string>
+    <string name="tx_not_seen_reason">Ответ сервера: %1$s</string>
 
     <string name="popup_retry">Повторить попытку</string>
     <string name="popup_view_invoice">Просмотреть инвойс</string>
@@ -493,6 +499,8 @@
     <string name="dialog_send_btc_pending_unknown_clear">Я проверил статус, разрешить повтор</string>
     <string name="dialog_send_btc_pending_unknown_clear_notice">Очистка этого блокиратора не отменяет транзакцию. Подтверждайте только после проверки статуса транзакции.</string>
     <string name="dialog_send_btc_store_warning">Не удалось безопасно обновить локальное состояние ожидаемой отправки: %1$s</string>
+    <string name="dialog_send_btc_paid_unseen">Есть более ранний платёж на этот же адрес, которого пока нет на других серверах:\n%1$s\n\nОн ещё может быть подтверждён, поэтому при повторной оплате получатель может получить деньги дважды.</string>
+    <string name="dialog_send_btc_pay_again">Оплатить снова</string>
     <string name="dialog_send_btc_min_relay_required_total">Минимальная ОБЩАЯ комиссия от сервера для отклонённого кандидата: %1$s sat</string>
     <string name="dialog_send_btc_review_fee">Проверить комиссию</string>
     <string name="dialog_send_btc_review_changed">Детали транзакции изменились. Проверьте черновик перед отправкой.</string>

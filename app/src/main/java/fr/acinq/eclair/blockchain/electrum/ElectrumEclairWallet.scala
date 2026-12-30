@@ -4,7 +4,7 @@ import akka.actor.ActorRef
 import akka.pattern.ask
 import fr.acinq.bitcoin.{ByteVector32, OP_PUSHDATA, OP_RETURN, OutPoint, Satoshi, Script, Transaction, TxIn, TxOut}
 import fr.acinq.eclair.blockchain.BroadcastResult
-import fr.acinq.eclair.blockchain.BroadcastResult.Sent
+import fr.acinq.eclair.blockchain.BroadcastResult.{NotSent, Sent}
 import fr.acinq.eclair.blockchain.EclairWallet
 import fr.acinq.eclair.blockchain.EclairWallet._
 import fr.acinq.eclair.blockchain.electrum.ElectrumClient.BroadcastTransaction
@@ -46,7 +46,8 @@ case class ElectrumEclairWallet(walletRef: ActorRef, ewt: ElectrumWalletType, in
   override def broadcastDetailed(tx: Transaction): Future[BroadcastResult] = {
     walletRef ? BroadcastTransaction(tx) map {
       case ElectrumClient.BroadcastTransactionResponse(_, None) => Sent
-      case res: ElectrumClient.BroadcastTransactionResponse if res.error.exists(error => ElectrumWatcher.isInChain(error.message)) => Sent
+      case res: ElectrumClient.BroadcastTransactionResponse if res.error.exists(error => BroadcastCheck.isTaken(error.message)) => Sent
+      case ElectrumClient.BroadcastTransactionResponse(_, Some(NOT_CONNECTED)) => NotSent
 
       case res: ElectrumClient.BroadcastTransactionResponse if res.error.isDefined =>
         val outcome = BroadcastResult.fromError(res.error.get)

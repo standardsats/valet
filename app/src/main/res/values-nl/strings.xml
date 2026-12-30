@@ -188,6 +188,12 @@
 
     <string name="tx_state_confs">diepte %1$s van %2$s</string>
     <string name="tx_state_double_spent">mislukt</string>
+    <string name="tx_state_checking">controleren</string>
+    <string name="tx_state_not_seen">nog niet gezien</string>
+    <string name="tx_state_seen">gezien door het netwerk</string>
+    <string name="tx_send_again">Opnieuw verzenden</string>
+    <string name="tx_not_seen_explain">Andere servers hebben deze transactie nog niet: %1$s\n\nDe munten blijven gereserveerd, dus een nieuwe betaling gebruikt alleen andere munten. De portemonnee zoekt en verzendt de transactie opnieuw telkens als er verbinding is. U kunt ook op Opnieuw verzenden tikken in de transactie.</string>
+    <string name="tx_not_seen_reason">Een server meldt: %1$s</string>
 
     <string name="popup_retry">Probeer betaling opnieuw</string>
     <string name="popup_view_invoice">Bekijk factuur</string>
@@ -483,6 +489,8 @@
     <string name="dialog_send_btc_pending_unknown_clear">Ik heb de status gecontroleerd, opnieuw proberen toestaan</string>
     <string name="dialog_send_btc_pending_unknown_clear_notice">Het wissen van deze blokkade annuleert geen transactie. Bevestig pas na controle van de transactiestatus.</string>
     <string name="dialog_send_btc_store_warning">Lokale status van wachtende uitzending kon niet veilig worden bijgewerkt: %1$s</string>
+    <string name="dialog_send_btc_paid_unseen">Er is een eerdere betaling aan hetzelfde adres die andere servers nog niet hebben:\n%1$s\n\nDeze kan nog bevestigd worden, dus als u opnieuw betaalt kan de ontvanger twee keer betaald worden.</string>
+    <string name="dialog_send_btc_pay_again">Opnieuw betalen</string>
     <string name="dialog_send_btc_min_relay_required_total">Door server gemelde minimale TOTALE fee voor deze geweigerde kandidaat: %1$s sat</string>
     <string name="dialog_send_btc_review_fee">Fee controleren</string>
     <string name="dialog_send_btc_review_changed">Transactiegegevens zijn gewijzigd. Controleer het concept voor verzenden.</string>

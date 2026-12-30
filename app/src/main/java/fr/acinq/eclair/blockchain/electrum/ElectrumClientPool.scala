@@ -90,6 +90,27 @@ class ElectrumClientPool(blockCount: AtomicLong, blockTip: AtomicReference[(Long
   }
 
   whenUnhandled {
+    case Event(GetConnections(context), data) =>
+      val (masterOpt, clients) = data match {
+        case d: ConnectedData => (Some(d.master), d.tips.keySet)
+        case _ => (None, Set.empty[ActorRef])
+      }
+
+      def connection(client: ActorRef): Option[Connection] = for {
+        address <- addresses.get(client)
+        server <- serverAddresses.find(_.address == address)
+      } yield Connection(client, server)
+
+      stay replying Connections(masterOpt flatMap connection, (clients -- masterOpt).toList flatMap connection, serverAddresses, context)
+
+    case Event(ReplaceMaster(client), d: ConnectedData) if d.master == client && d.tips.size > 1 =>
+      // A connection to a former master stays: a tx which it has not relayed may have had too low a fee
+      val (bestClient, (height, tip)) = (d.tips - client).toSeq.maxBy(_._2._1)
+      switchMaster(bestClient, height, tip, d)
+
+    case Event(_: ReplaceMaster, _) =>
+      stay
+
     case Event(InitConnect, _) =>
       val connections = Math.min(LNParams.maxChainConnectionsCount, serverAddresses.size)
       (0 until connections).foreach(_ => self ! Connect)
@@ -140,18 +161,23 @@ class ElectrumClientPool(blockCount: AtomicLong, blockTip: AtomicReference[(Long
         // we check that the current connection is not our master because on regtest when you generate several blocks at once
         // (and maybe on testnet in some pathological cases where there's a block every second) it may seen like our master
         // skipped a block and is suddenly at height + 2
-        log.info("switching to master {} at {}", remoteAddress, tip)
-        // we've switched to a new master, treat this as a disconnection/reconnection
-        // so users (wallet, watcher, ...) will reset their subscriptions
-        statusListeners.foreach(_ ! ElectrumClient.ElectrumDisconnected)
-        context.system.eventStream.publish(ElectrumClient.ElectrumDisconnected)
-        statusListeners.foreach(_ ! ElectrumClient.ElectrumReady(height, tip, remoteAddress))
-        context.system.eventStream.publish(ElectrumClient.ElectrumReady(height, tip, remoteAddress))
-        goto(Connected) using d.copy(master = connection, tips = d.tips + (connection -> (height, tip)))
+        switchMaster(connection, height, tip, d)
       case Some(d) =>
         log.debug("received tip {} from {} at {}", tip, remoteAddress, height)
         stay using d.copy(tips = d.tips + (connection -> (height, tip)))
     }
+  }
+
+  private def switchMaster(connection: ActorRef, height: Int, tip: BlockHeader, d: ConnectedData) = {
+    val remoteAddress = addresses(connection)
+    log.info("switching to master {} at {}", remoteAddress, tip)
+    // we've switched to a new master, treat this as a disconnection/reconnection
+    // so users (wallet, watcher, ...) will reset their subscriptions
+    statusListeners.foreach(_ ! ElectrumClient.ElectrumDisconnected)
+    context.system.eventStream.publish(ElectrumClient.ElectrumDisconnected)
+    statusListeners.foreach(_ ! ElectrumClient.ElectrumReady(height, tip, remoteAddress))
+    context.system.eventStream.publish(ElectrumClient.ElectrumReady(height, tip, remoteAddress))
+    goto(Connected) using d.copy(master = connection, tips = d.tips + (connection -> (height, tip)))
   }
 
   private def updateBlockCount(blockCount: Long): Unit = {
@@ -166,7 +192,25 @@ class ElectrumClientPool(blockCount: AtomicLong, blockTip: AtomicReference[(Long
 }
 
 object ElectrumClientPool {
-  case class ElectrumServerAddress(address: InetSocketAddress, ssl: SSL)
+  case class ElectrumServerAddress(address: InetSocketAddress, ssl: SSL, group: Option[String] = None) {
+    // Servers of one operator are not independent: these have the same group or share a domain, an IP address is taken as a whole
+    lazy val operator: String = group getOrElse {
+      val host = address.getHostString.toLowerCase
+      val isIp = host.contains(":") || host.forall(char => char.isDigit || char == '.')
+      if (isIp) host else host.split('.').takeRight(2).mkString(".")
+    }
+  }
+
+  // A server which we are connected to, requests may be sent to its client directly
+  case class Connection(client: ActorRef, server: ElectrumServerAddress)
+
+  case class GetConnections(context: Any)
+  case class Connections(master: Option[Connection], others: List[Connection], servers: Set[ElectrumServerAddress], context: Any) {
+    lazy val all: List[Connection] = master.toList ::: others
+  }
+
+  // This server has taken a tx and has not given it to others
+  case class ReplaceMaster(client: ActorRef)
 
   var loadFromChainHash: ByteVector32 => Set[ElectrumServerAddress] = {
     case Block.LivenetGenesisBlock.hash => readServerAddresses(classOf[ElectrumServerAddress] getResourceAsStream "/electrum/servers_mainnet.json")
@@ -181,7 +225,8 @@ object ElectrumClientPool {
     values.filter { case (_, fields) => (fields \ "s") != JNothing }.map { case (name, fields) =>
       val port = (fields \ "s").asInstanceOf[JString].s.toInt
       val address = InetSocketAddress.createUnresolved(name, port)
-      ElectrumServerAddress(address, SSL.LOOSE)
+      val group = Some(fields \ "group") collect { case JString(value) => value }
+      ElectrumServerAddress(address, SSL.LOOSE, group)
     }.toSet
 
   } finally {

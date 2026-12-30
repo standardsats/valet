@@ -2,10 +2,10 @@ package fr.acinq.eclair.blockchain.electrum.db.sqlite
 
 import fr.acinq.bitcoin.{ByteVector32, Transaction}
 import fr.acinq.eclair.blockchain.electrum.ElectrumClient.{GetMerkleResponse, TransactionHistoryItem}
-import fr.acinq.eclair.blockchain.electrum.{ElectrumClient, ElectrumWallet, PersistentData}
+import fr.acinq.eclair.blockchain.electrum.{ElectrumClient, ElectrumWallet, PersistentData, SentTx}
 import fr.acinq.eclair.wire.ChannelCodecs._
 import fr.acinq.eclair.wire.CommonCodecs._
-import scodec.Codec
+import scodec.{Attempt, Codec, DecodeResult}
 import scodec.bits.BitVector
 import scodec.codecs._
 
@@ -53,6 +53,18 @@ object SqliteWalletDb {
     (wire: BitVector) => listOfN(uint16, bytes32 ~ proofCodec).decode(wire).map(_.map(_.toMap))
   )
 
+  val sentTxCodec: Codec[SentTx] = {
+    (txCodec withContext "tx") ::
+      (uint8 withContext "status") ::
+      (listOfN(uint16, cstring).xmap[Set[String]](_.toSet, _.toList) withContext "sentTo")
+  }.as[SentTx]
+
+  // It was added later, so there is nothing to read in data which an older version has stored
+  val sentTxsCodec: Codec[List[SentTx]] = Codec[List[SentTx]](
+    (sentTxs: List[SentTx]) => listOfN(uint16, sentTxCodec).encode(sentTxs),
+    (wire: BitVector) => if (wire.isEmpty) Attempt.successful(DecodeResult(Nil, wire)) else listOfN(uint16, sentTxCodec).decode(wire)
+  )
+
   val persistentDataCodec: Codec[PersistentData] = {
       (int32 withContext "accountKeysCount") ::
       (int32 withContext "changeKeysCount") ::
@@ -62,6 +74,7 @@ object SqliteWalletDb {
       (historyCodec withContext "history") ::
       (proofsCodec withContext "proofs") ::
       (listOfN(uint16, txCodec) withContext "pendingTransactions") ::
-      (listOfN(uint16, outPointCodec) withContext "excludedOutpoints")
+      (listOfN(uint16, outPointCodec) withContext "excludedOutpoints") ::
+      (sentTxsCodec withContext "sentTxs")
   }.as[PersistentData]
 }

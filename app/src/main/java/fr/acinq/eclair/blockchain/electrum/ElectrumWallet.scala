@@ -1,8 +1,9 @@
 package fr.acinq.eclair.blockchain.electrum
 
-import akka.actor.{ActorRef, FSM, PoisonPill}
+import akka.actor.{ActorRef, FSM, OneForOneStrategy, PoisonPill, Props, SupervisorStrategy, Terminated}
 import fr.acinq.bitcoin.DeterministicWallet._
 import fr.acinq.bitcoin._
+import fr.acinq.eclair.blockchain.BroadcastResult
 import fr.acinq.eclair.blockchain.EclairWallet._
 import fr.acinq.eclair.blockchain.bitcoind.rpc.Error
 import fr.acinq.eclair.blockchain.electrum.Blockchain.RETARGETING_PERIOD
@@ -24,7 +25,47 @@ import scala.util.{Success, Try}
 
 class ElectrumWallet(client: ActorRef, chainSync: ActorRef, params: WalletParameters, ewt: ElectrumWalletType) extends FSM[State, ElectrumData] {
 
-  def persistAndNotify(data: ElectrumData): ElectrumData = {
+  def checkTiming: BroadcastCheck.Timing = BroadcastCheck.DEFAULT_TIMING
+
+  // A check which is restarted would forget which servers have got a tx from us, so it is started again on a next occasion
+  override val supervisorStrategy: SupervisorStrategy = OneForOneStrategy(loggingEnabled = false) { case _ => SupervisorStrategy.stop }
+
+  private var checks: Map[ActorRef, RunningCheck] = Map.empty
+
+  def isChecked(txid: ByteVector32): Boolean = checks.values.exists(_.tx.txid == txid)
+
+  def startCheck(sent: SentTx, isNew: Boolean, requester: Option[ActorRef]): Unit = {
+    val (pool, timing, ec) = (client, checkTiming, context.dispatcher)
+    val check = context actorOf Props(new BroadcastCheck(sent.tx, sent.sentTo, isNew, pool, timing)(ec))
+    checks += check -> RunningCheck(sent.tx, isNew, requester)
+    context watch check
+  }
+
+  // These are not known to be in a network: maybe a server has kept a tx to itself, or an app was closed before it was known
+  def checkWaitingTxs(data: ElectrumData): Unit =
+    for (sent <- data.currentSentTxs if data.waitingTxs.contains(sent) && !isChecked(sent.tx.txid)) {
+      if (!data.transactions.contains(sent.tx.txid)) publishSentTx(data, sent.tx)
+      startCheck(sent, isNew = false, requester = None)
+    }
+
+  // A user must see a tx even if a server does not list it
+  def publishSentTx(data: ElectrumData, tx: Transaction): Unit = data.computeTransactionDelta(tx) foreach { delta =>
+    context.system.eventStream publish data.transactionReceived(tx, delta.feeOpt, delta.received, delta.sent, ewt.xPub, params.headerDb)
+  }
+
+  def checkFinished(check: ActorRef, data: ElectrumData, isSeen: Boolean, error: Option[Error]): ElectrumData = {
+    val RunningCheck(tx, _, requester) = checks(check)
+    checks -= check
+
+    val data1 = persistAndNotify(data.withSentTxStatus(tx.txid, if (isSeen) SentTx.SEEN else SentTx.NOT_SEEN))
+    // A tx which was sent long ago is looked for on each connection, so this is only told right after it is sent, and not if it is replaced or mined already
+    val isWanted = data1.currentSentTxs.exists(sent => sent.tx.txid == tx.txid && sent.status == SentTx.NOT_SEEN)
+    if (isWanted && requester.isDefined) context.system.eventStream publish TransactionNotSeen(tx, error.map(BroadcastResult.shownReason), ewt.xPub)
+    data1
+  }
+
+  def persistAndNotify(data0: ElectrumData): ElectrumData = {
+    val data = data0.withoutSettledTxs
     setTimer(KEY_REFILL, KEY_REFILL, 100.millis, repeat = false)
     if (data.lastReadyMessage contains data.currentReadyMessage) return data
     val data1 = data.copy(lastReadyMessage = data.currentReadyMessage.asSome)
@@ -60,12 +101,15 @@ class ElectrumWallet(client: ActorRef, chainSync: ActorRef, params: WalletParame
 
       stay using ElectrumData(ewt, Blockchain(ewt.chainHash, checkpoints = Vector.empty, headersMap = Map.empty, bestchain = Vector.empty), firstAccountKeys.toVector, firstChangeKeys.toVector,
         persisted.excludedOutPoints, persisted.status, persisted.transactions, persisted.overriddenPendingTxids, persisted.history, persisted.proofs, pendingHistoryRequests = Set.empty,
-        pendingHeadersRequests = Set.empty, pendingTransactionRequests = Set.empty, pendingTransactions = persisted.pendingTransactions).withoutForgedTxs
+        pendingHeadersRequests = Set.empty, pendingTransactionRequests = Set.empty, pendingTransactions = persisted.pendingTransactions,
+        sentTxs = persisted.sentTxs.map(_.withoutCheck)).withoutForgedTxs
 
     case Event(blockchain1: Blockchain, data) =>
       for (scriptHash <- data.accountKeyMap.keys) client ! ElectrumClient.ScriptHashSubscription(scriptHash, self)
       for (scriptHash <- data.changeKeyMap.keys) client ! ElectrumClient.ScriptHashSubscription(scriptHash, self)
-      goto(RUNNING) using persistAndNotify(withChain(data, blockchain1))
+      val data1 = persistAndNotify(withChain(data, blockchain1))
+      checkWaitingTxs(data1)
+      goto(RUNNING) using data1
   }
 
   when(RUNNING) {
@@ -165,7 +209,10 @@ class ElectrumWallet(client: ActorRef, chainSync: ActorRef, params: WalletParame
 
       // A tx which leaves a history (replaced or dropped from mempool) or comes back may change which of conflicting txs wins
       val txidsChanged = data.history.getOrElse(scriptHash, Nil).map(_.txHash).toSet != items1.map(_.txHash).toSet
-      stay using persistAndNotify(if (txidsChanged) data1.withOverridingTxids else data1)
+      val data2 = persistAndNotify(if (txidsChanged) data1.withOverridingTxids else data1)
+      // Our server does not have a tx anymore, so others may not have it too
+      if (data.sentTxs.exists(sent => data.isListed(sent.tx.txid) && !data2.isListed(sent.tx.txid))) checkWaitingTxs(data2)
+      stay using data2
 
     // It is not us who have made this tx: if it was shown to a user as a sent one then its fee bump would be signed by us and would pay to whoever is in it
     case Event(GetTransactionResponse(tx, _), data) if data.isForged(tx) =>
@@ -218,12 +265,56 @@ class ElectrumWallet(client: ActorRef, chainSync: ActorRef, params: WalletParame
           stay using data0.copy(transactions = data.transactions - txid)
       }
 
+    case Event(ElectrumClient.BroadcastTransaction(tx), data) if data.proofs.contains(tx.txid) || data.sentTxs.exists(_.tx.txid == tx.txid) && !data.isWaiting(tx.txid) =>
+      // There is no need to send it again: it is in a block, or a network is known to have it
+      stay replying ElectrumClient.BroadcastTransactionResponse(tx)
+
+    case Event(ElectrumClient.BroadcastTransaction(tx), data) if data.spendsOurCoins(tx) =>
+      val isNew = !data.isWaiting(tx.txid) && !data.isListed(tx.txid)
+      // It is stored before anyone gets it, so its coins are not spent twice whatever happens next
+      val data1 = persistAndNotify(data withSentTx tx)
+      for (sent <- data1.sentTxs if sent.tx.txid == tx.txid && !isChecked(tx.txid)) startCheck(sent, isNew, sender.asSome)
+      // There is no need to send a tx which this one is meant to replace
+      for ((check, RunningCheck(otherTx, _, _)) <- checks if data1.sentTxs.exists(sent => sent.tx.txid == tx.txid && sent.conflictsWith(otherTx))) context stop check
+      if (isNew) stay using data1 else stay using data1 replying ElectrumClient.BroadcastTransactionResponse(tx)
+
     case Event(bc: ElectrumClient.BroadcastTransaction, _) =>
       client forward bc
       stay
   }
 
   whenUnhandled {
+    case Event(BroadcastCheck.SentTo(txid, operator), data) =>
+      stay using persistAndNotify(data.withSentTxServer(txid, operator))
+
+    case Event(BroadcastCheck.Answer(_, errorOpt), data) if checks.contains(sender) =>
+      val check = checks(sender)
+
+      // One who sends a tx again has got an answer already
+      if (check.isNew) check.requester.foreach(_ ! ElectrumClient.BroadcastTransactionResponse(check.tx, errorOpt))
+
+      if (errorOpt.isDefined) {
+        checks -= sender
+        val data1 = persistAndNotify(data withoutSentTx check.tx.txid)
+        // A tx which this one was meant to replace is still on its way then
+        if (stateName == RUNNING) checkWaitingTxs(data1)
+        stay using data1
+      } else {
+        if (check.isNew) publishSentTx(data, check.tx)
+        stay
+      }
+
+    case Event(BroadcastCheck.Result(_, isSeen, errorOpt), data) if checks.contains(sender) =>
+      stay using checkFinished(sender, data, isSeen, errorOpt)
+
+    case Event(Terminated(check), data) if checks.contains(check) =>
+      // It could be stopped before its first answer
+      for (requester <- checks(check).requester) requester ! ElectrumClient.BroadcastTransactionResponse(checks(check).tx)
+      stay using checkFinished(check, data, isSeen = false, error = None)
+
+    case Event(_: Terminated, _) =>
+      stay
+
     case Event(ForceResync, _) =>
       // A wallet which is not running gets a full resync anyway once it connects
       stay
@@ -237,7 +328,8 @@ class ElectrumWallet(client: ActorRef, chainSync: ActorRef, params: WalletParame
       val depth = data.depth(tx.txid)
       val stamp = data.timestamp(tx.txid, params.headerDb)
       // A replacing tx may not touch this wallet at all (a payer sends coins back to self), then only a missing history item tells
-      val isDropped = stateName == RUNNING && data.isUnlisted(tx.txid)
+      // A tx which we have sent is not dropped if a server does not list it: it may be in a network, or a wallet is going to send it again
+      val isDropped = stateName == RUNNING && data.isUnlisted(tx.txid) && !data.sentTxs.exists(_.tx.txid == tx.txid)
       // An older version could have shown a forged tx to a user, it stays in a list of txs but is never going to be confirmed
       val isDoubleSpent = doubleSpendTrials.contains(true) || isDropped || depth < 1 && data.isForged(tx)
       stay replying IsDoubleSpentResponse(tx, depth, stamp, isDoubleSpent)
@@ -274,8 +366,7 @@ class ElectrumWallet(client: ActorRef, chainSync: ActorRef, params: WalletParame
     case Event(_: RBFReroute, _) => stay replying RBFResponse(RBF_DISABLED.asLeft)
 
     case Event(ElectrumClient.BroadcastTransaction(tx), _) =>
-      val notConnected = Error(code = -1, "wallet is not connected").asSome
-      stay replying ElectrumClient.BroadcastTransactionResponse(tx, notConnected)
+      stay replying ElectrumClient.BroadcastTransactionResponse(tx, NOT_CONNECTED.asSome)
 
     case Event(KEY_REFILL, data) if data.firstUnusedChangeKeys.size < params.gapLimit =>
       val newKey = derivePublicKey(ewt.changeMaster, data.changeKeys.last.path.lastChildNumber + 1)
@@ -304,6 +395,12 @@ object ElectrumWallet {
   type TxHistoryItemList = List[TransactionHistoryItem]
 
   final val KEY_REFILL = "key-refill"
+
+  // A tx is not sent and not stored
+  val NOT_CONNECTED: Error = Error(code = -1, "wallet is not connected")
+
+  // A requester has sent a tx and waits for an answer, there is none if a wallet looks for a tx on its own
+  case class RunningCheck(tx: Transaction, isNew: Boolean, requester: Option[ActorRef])
 
   // RBF
   final val GENERATION_FAIL = 0
@@ -362,7 +459,25 @@ object ElectrumWallet {
 
   sealed trait WalletEvent { val xPub: ExtendedPublicKey }
   case class TransactionReceived(tx: Transaction, depth: Long, stamp: Long, received: Satoshi, sent: Satoshi, walletAddreses: List[String], xPub: ExtendedPublicKey, feeOpt: Option[Satoshi] = None) extends WalletEvent
-  case class WalletReady(balance: Satoshi, height: Long, heightsCode: Int, xPub: ExtendedPublicKey, unExcludedUtxos: Seq[Utxo], excludedOutPoints: List[OutPoint] = Nil) extends WalletEvent
+  case class TransactionNotSeen(tx: Transaction, reason: Option[String], xPub: ExtendedPublicKey) extends WalletEvent
+  case class WalletReady(balance: Satoshi, height: Long, heightsCode: Int, xPub: ExtendedPublicKey, unExcludedUtxos: Seq[Utxo], excludedOutPoints: List[OutPoint] = Nil,
+                         waitingChange: Satoshi = Satoshi(0L), sentTxs: List[SentTx] = Nil) extends WalletEvent
+}
+
+object SentTx {
+  final val CHECKING = 0
+  final val NOT_SEEN = 1
+  final val SEEN = 2
+}
+
+// A tx which we have sent, it is kept until a block has it. Servers which have got it from us are not asked if a network has it
+case class SentTx(tx: Transaction, status: Int = SentTx.CHECKING, sentTo: Set[String] = Set.empty) {
+  lazy val spentOutPoints: Set[OutPoint] = tx.txIn.map(_.outPoint).toSet
+
+  def conflictsWith(other: Transaction): Boolean = other.txid != tx.txid && other.txIn.exists(spentOutPoints contains _.outPoint)
+
+  // An app was closed before a check was over
+  def withoutCheck: SentTx = if (status == SentTx.CHECKING) copy(status = SentTx.NOT_SEEN) else this
 }
 
 case class Utxo(key: ExtendedPublicKey, item: ElectrumClient.UnspentItem)
@@ -381,7 +496,8 @@ case class ElectrumData(ewt: ElectrumWalletType, blockchain: Blockchain,
                         status: Map[ByteVector32, String], transactions: Map[ByteVector32, Transaction], overriddenPendingTxids: Map[ByteVector32, ByteVector32],
                         history: Map[ByteVector32, TxHistoryItemList], proofs: Map[ByteVector32, GetMerkleResponse], pendingHistoryRequests: Set[ByteVector32] = Set.empty,
                         pendingTransactionRequests: Set[ByteVector32] = Set.empty, pendingHeadersRequests: Set[GetHeaders] = Set.empty, pendingTransactions: List[Transaction] = Nil,
-                        pendingMerkleResponses: Set[GetMerkleResponse] = Set.empty, lastReadyMessage: Option[WalletReady] = None) { me =>
+                        pendingMerkleResponses: Set[GetMerkleResponse] = Set.empty, lastReadyMessage: Option[WalletReady] = None,
+                        sentTxs: List[SentTx] = Nil) { me =>
 
   lazy val publicScriptAccountMap: Map[ByteVector, ExtendedPublicKey] = accountKeys.map(key => ewt.writePublicKeyScriptHash(key.publicKey) -> key).toMap
   lazy val publicScriptChangeMap: Map[ByteVector, ExtendedPublicKey] = changeKeys.map(key => ewt.writePublicKeyScriptHash(key.publicKey) -> key).toMap
@@ -390,7 +506,8 @@ case class ElectrumData(ewt: ElectrumWalletType, blockchain: Blockchain,
   lazy val accountKeyMap: Map[ByteVector32, ExtendedPublicKey] = for (Tuple2(serialized, key) <- publicScriptAccountMap) yield (computeScriptHash(serialized), key)
   lazy val changeKeyMap: Map[ByteVector32, ExtendedPublicKey] = for (Tuple2(serialized, key) <- publicScriptChangeMap) yield (computeScriptHash(serialized), key)
 
-  lazy val currentReadyMessage: WalletReady = WalletReady(balance, blockchain.tip.height, proofs.hashCode + transactions.hashCode, ewt.xPub, unExcludedUtxos, excludedOutPoints)
+  lazy val currentReadyMessage: WalletReady = WalletReady(balance, blockchain.tip.height, proofs.hashCode + transactions.hashCode, ewt.xPub,
+    unExcludedUtxos.filterNot(isReserved), excludedOutPoints, waitingChange, sentTxs)
 
   lazy val firstUnusedAccountKeys: immutable.Iterable[ExtendedPublicKey] = accountKeyMap.collect {
     case (nonExistentScriptHash, privKey) if !status.contains(nonExistentScriptHash) => privKey
@@ -398,7 +515,7 @@ case class ElectrumData(ewt: ElectrumWalletType, blockchain: Blockchain,
   }
 
   lazy val firstUnusedChangeKeys: immutable.Iterable[ExtendedPublicKey] = {
-    val usedChangeNumbers = transactions.values.flatMap(_.txOut).map(_.publicKeyScript).flatMap(publicScriptChangeMap.get).map(_.path.lastChildNumber).toSet
+    val usedChangeNumbers = (transactions.values ++ sentTxs.map(_.tx)).flatMap(_.txOut).map(_.publicKeyScript).flatMap(publicScriptChangeMap.get).map(_.path.lastChildNumber).toSet
     changeKeys.collect { case unusedChangeKey if !usedChangeNumbers.contains(unusedChangeKey.path.lastChildNumber) => unusedChangeKey }
   }
 
@@ -424,14 +541,65 @@ case class ElectrumData(ewt: ElectrumWalletType, blockchain: Blockchain,
 
   lazy val dustOutpoints: Seq[Utxo] = unExcludedUtxos.filter(utxo => utxo.item.value.sat < 546.sat)
 
-  lazy val utxos: Seq[Utxo] = unExcludedUtxos.filterNot(utxo => excludedOutPoints contains utxo.item.outPoint).filterNot(utxo => utxo.item.value.sat < 546.sat)
+  // A user may spend these, except for those which are reserved for a while
+  lazy val includedUtxos: Seq[Utxo] = unExcludedUtxos.filterNot(utxo => excludedOutPoints contains utxo.item.outPoint).filterNot(utxo => utxo.item.value.sat < 546.sat)
+
+  lazy val utxos: Seq[Utxo] = includedUtxos.filterNot(isReserved)
+
+  def isListed(txid: ByteVector32): Boolean = transactions.contains(txid) && historyTxids.contains(txid)
+
+  // A tx stops waiting once a network has it and our server lists it: its coins are seen as spent then, and its change as a usual coin
+  lazy val waitingTxs: List[SentTx] = sentTxs.filterNot(sent => sent.status == SentTx.SEEN && isListed(sent.tx.txid))
+
+  def isWaiting(txid: ByteVector32): Boolean = waitingTxs.exists(_.tx.txid == txid)
+
+  // A later tx is meant to replace an earlier one which spends the same coins
+  lazy val currentSentTxs: List[SentTx] = sentTxs.tails.collect { case sent :: later if !later.exists(_ conflictsWith sent.tx) => sent }.toList
+
+  lazy val reservedOutPoints: Set[OutPoint] = waitingTxs.flatMap(_.spentOutPoints).toSet
+
+  // Change can not be spent until a tx is seen, or if there is another tx on its way which replaces this one
+  lazy val reservedTxids: Set[ByteVector32] = sentTxs.map(_.tx).filter(tx => isWaiting(tx.txid) || waitingTxs.exists(_ conflictsWith tx)).map(_.txid).toSet
+
+  def isReserved(utxo: Utxo): Boolean = reservedOutPoints.contains(utxo.item.outPoint) || reservedTxids.contains(utxo.item.txHash)
+
+  // This is ours no matter if a tx gets to a network or not, but it can not be spent yet
+  lazy val waitingChange: Satoshi = currentSentTxs.filter(waitingTxs.contains).flatMap(_.tx.txOut).filter(isMine).map(_.amount).sum
+
+  def withSentTx(tx: Transaction): ElectrumData =
+    if (isWaiting(tx.txid)) copy(sentTxs = sentTxs.map(sent => if (sent.tx.txid == tx.txid && sent.status == SentTx.NOT_SEEN) sent.copy(status = SentTx.CHECKING) else sent))
+    else copy(sentTxs = sentTxs :+ SentTx(tx))
+
+  def withoutSentTx(txid: ByteVector32): ElectrumData = copy(sentTxs = sentTxs.filterNot(_.tx.txid == txid))
+
+  def withSentTxStatus(txid: ByteVector32, status: Int): ElectrumData =
+    copy(sentTxs = sentTxs.map(sent => if (sent.tx.txid == txid) sent.copy(status = status) else sent))
+
+  def withSentTxServer(txid: ByteVector32, operator: String): ElectrumData =
+    copy(sentTxs = sentTxs.map(sent => if (sent.tx.txid == txid) sent.copy(sentTo = sent.sentTo + operator) else sent))
+
+  // A tx is done with once it is in a block, once a tx which has replaced it is seen, or once its coins are spent in a block by another tx
+  def withoutSettledTxs: ElectrumData = if (sentTxs.isEmpty) me else {
+    val minedTxs = transactions.values.filter(tx => proofs contains tx.txid)
+
+    val left = sentTxs.tails.collect {
+      case sent :: later if !proofs.contains(sent.tx.txid) && !minedTxs.exists(sent.conflictsWith) &&
+        !later.exists(other => other.status == SentTx.SEEN && other.conflictsWith(sent.tx)) => sent
+    }.toList
+
+    if (left.size == sentTxs.size) me else copy(sentTxs = left)
+  }
+
+  def spendsOurCoins(tx: Transaction): Boolean = tx.txIn.map(_.outPoint).exists { outPoint =>
+    transactions.get(outPoint.txid).flatMap(_.txOut lift outPoint.index.toInt).exists(isMine)
+  }
 
   // Remove status for each script hash for which we have pending requests, this will make us query script hash history for these script hashes again when we reconnect
   def reset: ElectrumData = copy(status = status -- pendingHistoryRequests, pendingHistoryRequests = Set.empty, pendingTransactionRequests = Set.empty, pendingHeadersRequests = Set.empty, lastReadyMessage = None)
 
   // Startup keeps only the last 1500 keys in memory; their count is not the next derivation index.
   def toPersistent: PersistentData = PersistentData(accountKeys.lastOption.map(_.path.lastChildNumber.toInt + 1).getOrElse(0),
-    changeKeys.lastOption.map(_.path.lastChildNumber.toInt + 1).getOrElse(0), status, transactions, overriddenPendingTxids, history, proofs, pendingTransactions, excludedOutPoints)
+    changeKeys.lastOption.map(_.path.lastChildNumber.toInt + 1).getOrElse(0), status, transactions, overriddenPendingTxids, history, proofs, pendingTransactions, excludedOutPoints, sentTxs)
 
   def wasConfirmed(item: TransactionHistoryItem): Boolean = item.height > 0 || proofs.contains(item.txHash)
 
@@ -510,8 +678,11 @@ case class ElectrumData(ewt: ElectrumWalletType, blockchain: Blockchain,
   def rbfBump(bump: RBFBump, dustLimit: Satoshi): RBFResponse = if (isForged(bump.tx)) RBFResponse(FORGED_TX.asLeft) else {
     val tx1 = bump.tx.copy(txOut = bump.tx.txOut.filterNot(isMine), txIn = Nil)
 
+    // Coins which are reserved for a while are still coins: if there are any then a fee must not be taken from what a recipient gets
+    val hasOtherCoins = includedUtxos.exists(utxo => !bump.tx.txIn.exists(_.outPoint == utxo.item.outPoint))
+
     computeTransactionDelta(bump.tx) map {
-      case delta if delta.feeOpt.isDefined && bump.tx.txOut.size == 1 && tx1.txOut.nonEmpty && utxos.isEmpty =>
+      case delta if delta.feeOpt.isDefined && bump.tx.txOut.size == 1 && tx1.txOut.nonEmpty && !hasOtherCoins =>
         rbfReroute(tx1.txOut.head.publicKeyScript, delta.spentUtxos, bump.feeRatePerKw, dustLimit, bump.sequenceFlag)
 
       case delta if delta.feeOpt.isDefined =>
@@ -617,4 +788,4 @@ case class ElectrumData(ewt: ElectrumWalletType, blockchain: Blockchain,
 case class PersistentData(accountKeysCount: Int, changeKeysCount: Int, status: Map[ByteVector32, String] = Map.empty,
                           transactions: Map[ByteVector32, Transaction] = Map.empty, overriddenPendingTxids: Map[ByteVector32, ByteVector32] = Map.empty,
                           history: Map[ByteVector32, TxHistoryItemList] = Map.empty, proofs: Map[ByteVector32, GetMerkleResponse] = Map.empty,
-                          pendingTransactions: List[Transaction] = Nil, excludedOutPoints: List[OutPoint] = Nil)
+                          pendingTransactions: List[Transaction] = Nil, excludedOutPoints: List[OutPoint] = Nil, sentTxs: List[SentTx] = Nil)

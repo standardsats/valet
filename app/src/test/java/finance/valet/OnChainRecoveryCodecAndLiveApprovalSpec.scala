@@ -137,13 +137,11 @@ class OnChainRecoveryCodecAndLiveApprovalSpec {
     var decisions = 0
 
     AsyncBroadcastDispatcher.start(
-      reservation = OnChainSendRecoveryCoordinator.ReservationAccepted,
       sendFuture = {
         sendCalls = sendCalls + 1
         promise.future
       },
       toDecision = _ => OnChainSendRecoveryCoordinator.BroadcastAccepted,
-      onBlocked = _ => throw new AssertionError("unexpected blocked"),
       onDecision = _ => decisions = decisions + 1
     )
 
@@ -157,13 +155,11 @@ class OnChainRecoveryCodecAndLiveApprovalSpec {
     var failedSeenUnknown = false
 
     AsyncBroadcastDispatcher.start(
-      reservation = OnChainSendRecoveryCoordinator.ReservationAccepted,
       sendFuture = Future.failed(new RuntimeException("net down")),
       toDecision = result => {
         failedSeenUnknown = result.isInstanceOf[BroadcastResult.UnknownOutcome]
         OnChainSendRecoveryCoordinator.BroadcastStoreFailure("mapped")
       },
-      onBlocked = _ => throw new AssertionError("unexpected blocked"),
       onDecision = _ => failedLatch.countDown()
     )
 
@@ -174,13 +170,11 @@ class OnChainRecoveryCodecAndLiveApprovalSpec {
     var thrownSeenUnknown = false
 
     AsyncBroadcastDispatcher.start(
-      reservation = OnChainSendRecoveryCoordinator.ReservationAccepted,
       sendFuture = throw new RuntimeException("sync throw before future"),
       toDecision = result => {
         thrownSeenUnknown = result.isInstanceOf[BroadcastResult.UnknownOutcome]
         OnChainSendRecoveryCoordinator.BroadcastStoreFailure("mapped")
       },
-      onBlocked = _ => throw new AssertionError("unexpected blocked"),
       onDecision = _ => thrownLatch.countDown()
     )
 
@@ -189,15 +183,13 @@ class OnChainRecoveryCodecAndLiveApprovalSpec {
   }
 
   @Test
-  def asyncDispatcherMappingFailureOnSentKeepsAcceptedProofAndBlockedSkipsSend: Unit = {
+  def asyncDispatcherMappingFailureOnSentKeepsAcceptedProof: Unit = {
     val mappedLatch = new CountDownLatch(1)
     var mappedDecision: OnChainSendRecoveryCoordinator.BroadcastDecision = OnChainSendRecoveryCoordinator.BroadcastStoreFailure("init")
 
     AsyncBroadcastDispatcher.start(
-      reservation = OnChainSendRecoveryCoordinator.ReservationAccepted,
       sendFuture = Future.successful(BroadcastResult.Sent),
       toDecision = _ => throw new RuntimeException("store cleanup exploded"),
-      onBlocked = _ => throw new AssertionError("unexpected blocked"),
       onDecision = decision => {
         mappedDecision = decision
         mappedLatch.countDown()
@@ -206,22 +198,6 @@ class OnChainRecoveryCodecAndLiveApprovalSpec {
 
     assertTrue(mappedLatch.await(1, TimeUnit.SECONDS))
     assertTrue(mappedDecision.isInstanceOf[OnChainSendRecoveryCoordinator.BroadcastAcceptedWithWarning])
-
-    var sendCalls = 0
-    var blockedCalls = 0
-    AsyncBroadcastDispatcher.start(
-      reservation = OnChainSendRecoveryCoordinator.ReservationBlocked(OnChainSendRecoveryCoordinator.GateBlockedByStoreFailure("blocked")),
-      sendFuture = {
-        sendCalls = sendCalls + 1
-        Future.successful(BroadcastResult.Sent)
-      },
-      toDecision = _ => OnChainSendRecoveryCoordinator.BroadcastAccepted,
-      onBlocked = _ => blockedCalls = blockedCalls + 1,
-      onDecision = _ => throw new AssertionError("unexpected decision")
-    )
-
-    assertEquals(0, sendCalls)
-    assertEquals(1, blockedCalls)
   }
 
   @Test

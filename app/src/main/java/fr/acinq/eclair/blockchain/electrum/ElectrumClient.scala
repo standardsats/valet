@@ -169,6 +169,8 @@ class ElectrumClient(serverAddress: InetSocketAddress, ssl: SSL)(implicit val ec
 
   override def postStop: Unit = {
     pingTrigger.cancel
+    // Whoever stops this client does not need a connection anymore, it would stay open until a server closes it otherwise
+    channelOpenFuture.channel.close
     super.postStop
   }
 
@@ -397,11 +399,13 @@ object ElectrumClient {
       case JNull => None
       case JNothing => None
       case other =>
-        val message = other \ "message" match {
-          case JString(value) => value
+        // Some servers give a plain text instead of an object
+        val message = (other, other \ "message") match {
+          case (JString(value), _) => value
+          case (_, JString(value)) => value
           case _ => ""
         }
-        val code = other \ " code" match {
+        val code = other \ "code" match {
           case JInt(value) => value.intValue
           case JLong(value) => value.intValue
           case _ => 0
