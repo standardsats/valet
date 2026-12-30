@@ -21,6 +21,11 @@
         "t": "50001",
         "version": "1.4.2"
     },
+    "bitcoin-mainnet.blockstream.info": {
+        "pruning": "-",
+        "s": "50002",
+        "version": "1.4"
+    },
     "bitcoin.aranguren.org": {
         "pruning": "-",
         "s": "50002",
@@ -38,12 +43,6 @@
         "s": "57002",
         "t": "57001",
         "version": "1.4.5"
-    },
-    "blockstream.info": {
-        "pruning": "-",
-        "s": "700",
-        "t": "110",
-        "version": "1.4"
     },
     "btc.electroncash.dk": {
         "pruning": "-",
@@ -116,11 +115,6 @@
         "t": "50001",
         "version": "1.4"
     },
-    "electrum.pabu.io": {
-        "pruning": "-",
-        "s": "50002",
-        "version": "1.4.2"
-    },
     "electrum.qtornado.com": {
         "pruning": "-",
         "s": "50002",
@@ -138,6 +132,11 @@
         "s": "443",
         "version": "1.5"
     },
+    "fulcrum.bullbitcoin.com": {
+        "pruning": "-",
+        "s": "50002",
+        "version": "1.4"
+    },
     "fulcrum.grey.pw": {
         "pruning": "-",
         "s": "51002",
@@ -149,11 +148,6 @@
         "pruning": "-",
         "s": "50002",
         "t": "50001",
-        "version": "1.4.2"
-    },
-    "hodlers.beer": {
-        "pruning": "-",
-        "s": "50002",
         "version": "1.4.2"
     },
     "kareoke.qoppa.org": {
@@ -179,5 +173,10 @@
         "s": "50002",
         "t": "50001",
         "version": "1.4.2"
+    },
+    "wes.bullbitcoin.com": {
+        "pruning": "-",
+        "s": "50002",
+        "version": "1.4"
     }
 }
