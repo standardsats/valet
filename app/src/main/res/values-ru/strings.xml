@@ -422,6 +422,7 @@
     <string name="ln_info_close_coop">Кооперативное закрытие</string>
     <string name="ln_info_close_local">Принудительно закрыто локально</string>
     <string name="ln_info_close_remote">Принудительно закрыто удалённым узлом</string>
+    <string name="ln_info_tx_not_seen">На других серверах нет транзакции, которая защищает ваши деньги в этом канале. Не закрывайте приложение: кошелёк отправляет её снова с каждым новым блоком. Если вы используете свой сервер Electrum, проверьте, что он работает.</string>
     <string name="ln_info_await_close">Ожидается форс-закрытие&#8230;</string>
     <string name="ln_info_shutdown">Канал закрывается&#8230;</string>
     <string name="ln_info_opening">Открытие&#8230;</string>

@@ -416,6 +416,7 @@
     <string name="ln_info_close_coop">Fechamento cooperativo</string>
     <string name="ln_info_close_local">Fechado à força localmente</string>
     <string name="ln_info_close_remote">Fechado à força remotamente</string>
+    <string name="ln_info_tx_not_seen">Outros servidores não têm uma transação que protege seu dinheiro neste canal. Mantenha o aplicativo aberto: a carteira a envia novamente a cada novo bloco. Se você usa seu próprio servidor Electrum, verifique se ele funciona.</string>
     <string name="ln_info_await_close">Aguardando fechamento forçado…</string>
     <string name="ln_info_shutdown">Desligando&#8230;</string>
     <string name="ln_info_opening">Abrindo&#8230;</string>

@@ -38,7 +38,7 @@ class BroadcastCheckSpec {
     }))
 
     system.actorOf(Props(new Actor {
-      val check: ActorRef = context watch context.actorOf(Props(new BroadcastCheck(tx, sentBefore, isNew, pool, timing)(context.dispatcher)))
+      val check: ActorRef = context watch context.actorOf(Props(new BroadcastCheck(tx :: Nil, sentBefore, isNew, toAll = false, pool, timing)(context.dispatcher)))
       def receive: Receive = { case message => reports put message }
     }))
 

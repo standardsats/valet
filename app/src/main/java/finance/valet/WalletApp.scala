@@ -55,6 +55,8 @@ object WalletApp {
 
   val txDescriptions = mutable.Map.empty[ByteVector32, TxDescription]
   var currentChainNode: Option[InetSocketAddress] = None
+  // Txs of channels which others do not have a block after these were published
+  var notSeenChannelTxids: Set[ByteVector32] = Set.empty
 
   // A custom signet has the same genesis block as Mutinynet, so a setting tells them apart. It needs a custom Electrum server.
   // Set in makeOperational: channels on the device can keep the app on the chain of the local data
@@ -335,6 +337,7 @@ object WalletApp {
 
     val electrumPool = LNParams.loggedActor(Props(classOf[ElectrumClientPool], LNParams.blockCount, LNParams.blockTip, LNParams.chainHash, LNParams.ec), "connection-pool")
     val sync = LNParams.loggedActor(Props(classOf[ElectrumChainSync], electrumPool, params.headerDb, LNParams.chainHash), "chain-sync")
+    notSeenChannelTxids = Set.empty
     val watcher = LNParams.loggedActor(Props(new ElectrumWatcher(electrumPool, sync, params.headerDb)), "channel-watcher")
     val catcher = LNParams.loggedActor(Props(new WalletEventsCatcher), "events-catcher")
 
@@ -390,6 +393,11 @@ object WalletApp {
       override def onChainMasterSelected(event: InetSocketAddress): Unit = currentChainNode = event.asSome
 
       override def onChainDisconnected: Unit = currentChainNode = None
+
+      override def onChannelTxsNotSeen(event: ElectrumWatcher.ChannelTxsNotSeen): Unit = {
+        notSeenChannelTxids = event.txids
+        ChannelMaster.next(ChannelMaster.stateUpdateStream)
+      }
 
       override def onTransactionReceived(event: TransactionReceived): Unit = {
         // Coins of a tx which we send are taken off a balance before anyone gets this tx, while a balance before a tx is stored with it
