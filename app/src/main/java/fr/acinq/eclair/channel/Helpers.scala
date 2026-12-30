@@ -531,13 +531,13 @@ object Helpers {
     }
 
     def timedoutHtlcs(cs: NormalCommits, remoteCommit: RemoteCommit, remoteCommitPublished: RemoteCommitPublished, tx: Transaction): (Set[UpdateAddHtlc], Boolean) = {
-      def finder(hash: ByteVector): Option[UpdateAddHtlc] = findTimedOutHtlc(tx, hash, untrimmedHtlcs, Scripts.extractPaymentHashFromClaimHtlcTimeout, remoteCommitPublished.claimHtlcTimeoutTxs)
-
       lazy val untrimmedHtlcs = trimReceivedHtlcs(cs.remoteParams.dustLimit, remoteCommit.spec, cs.channelFeatures.commitmentFormat).map(_.add)
+      // HTLCs of one payment have the same hash and may have the same expiry, and not each of them has a tx of ours: an output which a tx takes is the only thing which tells them apart
+      lazy val htlcByOutPoint = outgoingHtlcOutputs(cs, remoteCommitPublished.commitTx).map(_.swap).toMap
 
-      // Fail dusty HTLCs if it's a commit tx, otherwise find the ones with matching hash
+      // Fail dusty HTLCs if it's a commit tx, otherwise find the ones whose outputs are taken after a timeout
       if (tx.txid == remoteCommit.txid) (remoteCommit.spec.incomingAdds -- untrimmedHtlcs, true)
-      else (tx.txIn.map(_.witness).collect(Scripts.extractPaymentHashFromClaimHtlcTimeout).flatMap(finder).toSet, false)
+      else (tx.txIn.filter(txIn => Scripts.extractPaymentHashFromClaimHtlcTimeout isDefinedAt txIn.witness).flatMap(txIn => htlcByOutPoint get txIn.outPoint).toSet, false)
     }
 
     /**

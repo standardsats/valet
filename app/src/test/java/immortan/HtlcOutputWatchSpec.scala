@@ -11,6 +11,7 @@ import fr.acinq.eclair.blockchain._
 import fr.acinq.eclair.channel.Helpers.Closing
 import fr.acinq.eclair.channel._
 import fr.acinq.eclair.transactions.RemoteFulfill
+import fr.acinq.eclair.MilliSatoshi
 import fr.acinq.eclair.wire.{LightningMessage, UpdateAddHtlc}
 import immortan.crypto.Tools.none
 import immortan.utils.{FeeRates, FeeRatesInfo}
@@ -242,5 +243,32 @@ class HtlcOutputWatchSpec {
     unrevoked.harness.inChannel(chan process WatchEventSpent(BITCOIN_OUTPUT_SPENT, theirSuccessTx))
     assertEquals(Vector(theirSuccessTx.txid), askedByNow collect { case watch: WatchConfirmed => watch.txId })
     assertEquals(Vector(RemoteFulfill(ourAdd, unrevoked.harness.preimage1)), fulfilled)
+  }
+
+  // One more part of the same payment, it has the same payment hash
+  val ourOtherAdd: UpdateAddHtlc = unrevoked.harness.fixture.add(1L, MilliSatoshi(60000000L), unrevoked.harness.preimage1)
+
+  // This returns their commit tx
+  def weOfferTwoPartsAndBothSign: Transaction = {
+    unrevoked.weOffer(ourAdd)
+    unrevoked.weOffer(ourOtherAdd)
+    unrevoked.weSignAndTheyRevoke
+    unrevoked.theySignAndWeRevoke
+    unrevoked.theirs.localCommit.publishableTxs.commitTx.tx
+  }
+
+  @Test
+  def confirmedTimeoutTxIsMatchedToHtlcByItsOutput: Unit = {
+    val theirCommitTx = weOfferTwoPartsAndBothSign
+    // Only a larger part is worth a fee of a tx which takes it back at this feerate
+    val midFeeEstimator: FeeEstimator = new FeeEstimator { def getFeeratePerKw(target: Int): FeeratePerKw = FeeratePerKw(Satoshi(100000L)) }
+    val published = Closing.claimRemoteCommitTxOutputs(unrevoked.ours, unrevoked.ours.remoteCommit, theirCommitTx, midFeeEstimator)
+    val outputs = Closing.outgoingHtlcOutputs(unrevoked.ours, theirCommitTx).toMap
+    val List(timeoutTx) = published.claimHtlcTimeoutTxs
+
+    assertEquals(ourAdd.cltvExpiry, ourOtherAdd.cltvExpiry)
+    assertEquals(outputs(ourOtherAdd), timeoutTx.txIn.head.outPoint)
+    // A smaller part is not failed when a tx which takes a larger part back is confirmed: a peer can still take it with a preimage
+    assertEquals((Set(ourOtherAdd), false), Closing.timedoutHtlcs(unrevoked.ours, unrevoked.ours.remoteCommit, published, timeoutTx))
   }
 }
