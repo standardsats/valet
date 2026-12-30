@@ -26,6 +26,9 @@ import scala.util.Try
 class MemoryChannelBag extends ChannelBag {
   var htlcInfoRows = Vector.empty[(Long, Long, ChannelBag.Hash160AndCltv)]
   var deleted = Vector.empty[ByteVector32]
+  var feeIds = Vector.empty[String]
+  // How many times a channel can not be removed
+  var failingDeletes = 0
 
   val db: DBInterface = new DBInterface {
     def txWrap[T](run: => T): T = run
@@ -38,7 +41,7 @@ class MemoryChannelBag extends ChannelBag {
 
   def all: Iterable[PersistentChannelData] = Nil
   def put(data: PersistentChannelData): PersistentChannelData = data
-  def delete(channelId: ByteVector32): Unit = synchronized(deleted :+= channelId)
+  def delete(channelId: ByteVector32): Unit = synchronized { if (failingDeletes > 0) { failingDeletes -= 1; throw new RuntimeException("A channel is not removed") } else deleted :+= channelId }
 
   def htlcInfos(commitNumer: Long): Iterable[ChannelBag.Hash160AndCltv] = synchronized(htlcInfoRows).collect { case (_, number, info) if number == commitNumer => info }
   def putHtlcInfo(sid: Long, commitNumber: Long, paymentHash: ByteVector32, cltvExpiry: CltvExpiry): Unit = synchronized(htlcInfoRows :+= (sid, commitNumber, ChannelBag.Hash160AndCltv(Crypto.ripemd160(paymentHash), cltvExpiry)))
@@ -46,7 +49,7 @@ class MemoryChannelBag extends ChannelBag {
   def rmHtlcInfos(sid: Long): Unit = synchronized(htlcInfoRows = htlcInfoRows.filterNot(_._1 == sid))
 
   def channelTxFeesSummary: Try[ChannelTxFeesSummary] = Try(ChannelTxFeesSummary(Satoshi(0L), 0L))
-  def addChannelTxFee(feePaid: Satoshi, idenitifer: String, tag: String): Unit = none
+  def addChannelTxFee(feePaid: Satoshi, idenitifer: String, tag: String): Unit = synchronized(feeIds :+= idenitifer)
 }
 
 class RevealedPreimageSpec {

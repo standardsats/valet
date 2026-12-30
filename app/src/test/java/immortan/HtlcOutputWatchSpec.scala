@@ -3,7 +3,8 @@ package immortan
 import java.util.concurrent.{LinkedBlockingQueue, TimeUnit}
 
 import akka.actor.{Actor, ActorRef, Props}
-import fr.acinq.bitcoin.{OutPoint, Satoshi, Transaction}
+import fr.acinq.bitcoin.{OutPoint, Satoshi, Transaction, TxIn, TxOut}
+import scodec.bits.ByteVector
 import fr.acinq.eclair.blockchain.electrum.ElectrumClient
 import fr.acinq.eclair.blockchain.electrum.ElectrumClient.{ScriptHashListUnspent, ScriptHashListUnspentResponse, UnspentItem}
 import fr.acinq.eclair.blockchain.fee.{FeeEstimator, FeeratePerKw, FeeratesPerKw}
@@ -15,7 +16,7 @@ import fr.acinq.eclair.MilliSatoshi
 import fr.acinq.eclair.wire.{LightningMessage, UpdateAddHtlc, UpdateFulfillHtlc}
 import immortan.crypto.Tools.none
 import immortan.utils.{FeeRates, FeeRatesInfo}
-import org.junit.Assert.{assertEquals, assertTrue}
+import org.junit.Assert.{assertEquals, assertFalse, assertTrue}
 import org.junit.Test
 
 class HtlcOutputWatchSpec {
@@ -75,7 +76,7 @@ class HtlcOutputWatchSpec {
     Stream.continually(asked.poll(10L, TimeUnit.SECONDS)).map(Option(_).get).takeWhile(_ != "marker").toVector
   }
 
-  def confirmed(tx: Transaction): WatchEventConfirmed = WatchEventConfirmed(BITCOIN_TX_CONFIRMED(tx), TxConfirmedAt(blockHeight = 400000, tx), txIndex = 0)
+  def confirmed(tx: Transaction, height: Int = 400000): WatchEventConfirmed = WatchEventConfirmed(BITCOIN_TX_CONFIRMED(tx), TxConfirmedAt(blockHeight = height, tx), txIndex = 0)
 
   def allOutgoing(chan: ChannelNormal): Set[UpdateAddHtlc] = chan.data.asInstanceOf[DATA_CLOSING].commitments.allOutgoing
 
@@ -350,28 +351,42 @@ class HtlcOutputWatchSpec {
 
     // The first one may be in a chain already, and it is what a channel waits for
     assertEquals(List(timeoutTx), Closing.withNewHtlcClaims(published, recomputed).claimHtlcTimeoutTxs)
+    // A fee of a tx of ours is counted even if that tx is not the one which is stored: a wallet may have been restored after it was sent
+    val closing = DATA_CLOSING(unrevoked.ours, waitingSince = 0L, remoteCommitPublished = Some(published))
+    val fee = theirCommitTx.txOut(outPoint.index.toInt).amount - otherTimeoutTx.txOut.map(_.amount).sum
+    assertEquals(Some(fee), Helpers.chainFeePaid(otherTimeoutTx, closing))
+    assertEquals(None, Helpers.chainFeePaid(takenBack(outPoint), closing))
     // A tx is added for an output which had none
     assertEquals(List(otherTimeoutTx), Closing.withNewHtlcClaims(published.copy(claimHtlcTimeoutTxs = Nil), recomputed).claimHtlcTimeoutTxs)
   }
 
-  @Test
-  def confirmedTxsOfOurCommitTxStayWhenPreimageComesLate: Unit = withWatcher {
-    // They offer an HTLC and both sides sign it, then we publish our commit tx: a preimage is not known yet
+  // They offer an HTLC and both sides sign it, its preimage is not known to us yet
+  def theyOfferAndBothSign: UpdateAddHtlc = {
     val theirAdd = unrevoked.harness.fixture.add(0L, MilliSatoshi(70000000L), unrevoked.harness.preimage2)
     unrevoked.theirs = unrevoked.theirs.addLocalProposal(theirAdd).copy(localNextHtlcId = unrevoked.theirs.localNextHtlcId + 1)
     unrevoked.ours = unrevoked.ours.receiveAdd(theirAdd)
     unrevoked.theySignAndWeRevoke
     unrevoked.weSignAndTheyRevoke
+    theirAdd
+  }
+
+  @Test
+  def confirmedTxsOfOurCommitTxStayWhenPreimageComesLate: Unit = withWatcher {
+    // They offer an HTLC and both sides sign it, then we publish our commit tx: a preimage is not known yet
+    val theirAdd = theyOfferAndBothSign
 
     val ourCommitTx = unrevoked.ours.localCommit.publishableTxs.commitTx.tx
     val published = Closing.claimCurrentLocalCommitTxOutputs(unrevoked.ours, ourCommitTx, unrevoked.harness.feeConf)
     val Some(mainTx) = published.claimMainDelayedOutputTx
     assertEquals(Nil, published.htlcSuccessTxs)
+    LNParams.blockCount.set(400000L)
 
     val chan = makeChannel
     unrevoked.harness.inChannel(chan process DATA_CLOSING(unrevoked.ours, waitingSince = 0L, localCommitPublished = Some(published)))
     unrevoked.harness.inChannel(chan process confirmed(ourCommitTx))
     unrevoked.harness.inChannel(chan process confirmed(mainTx))
+
+    assertEquals(Vector.empty, bag.deleted)
 
     // A preimage comes when both txs are deep in a chain, and a feerate is not what it was
     setFeerate(FeeratePerKw(Satoshi(5000L)))
@@ -384,5 +399,125 @@ class HtlcOutputWatchSpec {
     assertEquals(Some(mainTx), published1.claimMainDelayedOutputTx)
     assertTrue(published1.isCommitConfirmed)
     assertTrue(published1.isIrrevocablySpent(mainTx))
+  }
+
+  // A tx of a peer which takes an output back after a timeout
+  def takenBack(outPoint: OutPoint): Transaction = Transaction(version = 2, TxIn(outPoint, ByteVector.empty, 0L) :: Nil, TxOut(Satoshi(60000L), ByteVector.empty) :: Nil, lockTime = 500000L)
+  val takenBackAt = 500001
+
+  @Test
+  def channelStaysWhilePreimageOfIncomingHtlcMayCome: Unit = withWatcher {
+    // We relay a payment and publish our commit tx, a next node has not fulfilled that payment yet
+    val theirAdd = theyOfferAndBothSign
+    val ourCommitTx = unrevoked.ours.localCommit.publishableTxs.commitTx.tx
+    val published = Closing.claimCurrentLocalCommitTxOutputs(unrevoked.ours, ourCommitTx, unrevoked.harness.feeConf)
+    val Seq(Tuple2(add, outPoint)) = Closing.incomingHtlcOutputs(unrevoked.ours.localCommit)
+    assertEquals(theirAdd, add)
+    val Some(mainTx) = published.claimMainDelayedOutputTx
+    LNParams.blockCount.set(400000L)
+
+    val chan = makeChannel
+    unrevoked.harness.inChannel(chan process DATA_CLOSING(unrevoked.ours, waitingSince = 0L, localCommitPublished = Some(published)))
+    assertTrue(isWatched(askedByNow, outPoint))
+    unrevoked.harness.inChannel(chan process confirmed(ourCommitTx))
+    unrevoked.harness.inChannel(chan process confirmed(mainTx))
+    // Nothing is left for a tx of ours to take, but an output of their HTLC is there: we take it once a preimage comes
+    assertEquals(Vector.empty, bag.deleted)
+
+    // An app is started once again, and a preimage comes after that
+    val chan1 = makeChannel
+    setFeerate(lowFeerate)
+    unrevoked.harness.inChannel(chan1 process stored.get)
+    assertTrue(isWatched(askedByNow, outPoint))
+    unrevoked.harness.inChannel(chan1 process CMD_FULFILL_HTLC(unrevoked.harness.preimage2, theirAdd))
+    val Some(published1) = chan1.data.asInstanceOf[DATA_CLOSING].localCommitPublished
+    val (List(successTx), List(delayedTx)) = (published1.htlcSuccessTxs, published1.claimHtlcDelayedTxs)
+    assertTrue(askedByNow.collect { case publish: PublishAsap => publish.tx } contains successTx)
+    assertEquals(outPoint, successTx.txIn.head.outPoint)
+
+    unrevoked.harness.inChannel(chan1 process confirmed(successTx))
+    assertEquals(Vector.empty, bag.deleted)
+    unrevoked.harness.inChannel(chan1 process confirmed(delayedTx))
+    assertEquals(Vector(theirAdd.channelId), bag.deleted)
+  }
+
+  @Test
+  def channelIsDoneOncePeerTakesIncomingHtlcBack: Unit = withWatcher {
+    // A commit tx of a peer has an HTLC which that peer has sent to us, we have no preimage and so no tx of ours takes its output
+    val theirAdd = theyOfferAndBothSign
+    val theirCommitTx = unrevoked.theirs.localCommit.publishableTxs.commitTx.tx
+    val published = Closing.claimRemoteCommitTxOutputs(unrevoked.ours, unrevoked.ours.remoteCommit, theirCommitTx, unrevoked.harness.fixture.feeEstimator)
+    val Seq(Tuple2(add, outPoint)) = Closing.incomingHtlcOutputs(unrevoked.ours, theirCommitTx)
+    assertEquals(theirAdd.amountMsat.truncateToSatoshi, theirCommitTx.txOut(outPoint.index.toInt).amount)
+    assertEquals(Nil, published.claimHtlcSuccessTxs)
+    assertEquals(theirAdd, add)
+    LNParams.blockCount.set(400000L)
+
+    val chan = makeChannel
+    unrevoked.harness.inChannel(chan process DATA_CLOSING(unrevoked.ours, waitingSince = 0L, remoteCommitPublished = Some(published)))
+    assertTrue(isWatched(askedByNow, outPoint))
+    unrevoked.harness.inChannel(chan process confirmed(theirCommitTx))
+    for (tx <- published.claimMainOutputTx) unrevoked.harness.inChannel(chan process confirmed(tx))
+    assertEquals(Vector.empty, bag.deleted)
+
+    // A peer takes its HTLC back after a timeout: a preimage is of no use after that
+    val theirTimeoutTx = takenBack(outPoint)
+    unrevoked.harness.inChannel(chan process WatchEventSpent(BITCOIN_OUTPUT_SPENT, theirTimeoutTx))
+    assertTrue(askedByNow.exists { case watch: WatchConfirmed => watch.txId == theirTimeoutTx.txid case _ => false })
+    LNParams.blockCount.set(takenBackAt)
+    unrevoked.harness.inChannel(chan process confirmed(theirTimeoutTx, takenBackAt))
+    assertEquals(Vector(theirAdd.channelId), bag.deleted)
+    // A peer has paid a fee of that tx, it is not counted as ours
+    assertFalse(bag.feeIds contains theirTimeoutTx.txid.toHex)
+  }
+
+  @Test
+  def channelIsDoneOnceItIsTooLateForPreimage: Unit = withWatcher {
+    val theirAdd = theyOfferAndBothSign
+    val theirCommitTx = unrevoked.theirs.localCommit.publishableTxs.commitTx.tx
+    val published = Closing.claimRemoteCommitTxOutputs(unrevoked.ours, unrevoked.ours.remoteCommit, theirCommitTx, unrevoked.harness.fixture.feeEstimator)
+    val lastBlock = theirAdd.cltvExpiry.underlying + Closing.fulfillWaitBlocks
+    LNParams.blockCount.set(400000L)
+
+    val chan = makeChannel
+    unrevoked.harness.inChannel(chan process DATA_CLOSING(unrevoked.ours, waitingSince = 0L, remoteCommitPublished = Some(published)))
+    unrevoked.harness.inChannel(chan process confirmed(theirCommitTx))
+    for (tx <- published.claimMainOutputTx) unrevoked.harness.inChannel(chan process confirmed(tx))
+    unrevoked.harness.inChannel(chan process CurrentBlockCount(lastBlock))
+    assertEquals(Vector.empty, bag.deleted)
+
+    // Nobody takes that output, a channel does not wait for it forever, and it is removed once
+    unrevoked.harness.inChannel(chan process CurrentBlockCount(lastBlock + 1L))
+    unrevoked.harness.inChannel(chan process CurrentBlockCount(lastBlock + 2L))
+    assertEquals(Vector(theirAdd.channelId), bag.deleted)
+  }
+
+  @Test
+  def channelIsRemovedAgainIfThatFailsOrIfItIsStoredAfterThat: Unit = withWatcher {
+    val theirAdd = theyOfferAndBothSign
+    val theirCommitTx = unrevoked.theirs.localCommit.publishableTxs.commitTx.tx
+    val published = Closing.claimRemoteCommitTxOutputs(unrevoked.ours, unrevoked.ours.remoteCommit, theirCommitTx, unrevoked.harness.fixture.feeEstimator)
+    val lastBlock = theirAdd.cltvExpiry.underlying + Closing.fulfillWaitBlocks
+    LNParams.blockCount.set(400000L)
+
+    val chan = makeChannel
+    unrevoked.harness.inChannel(chan process DATA_CLOSING(unrevoked.ours, waitingSince = 0L, remoteCommitPublished = Some(published)))
+    unrevoked.harness.inChannel(chan process confirmed(theirCommitTx))
+    for (tx <- published.claimMainOutputTx) unrevoked.harness.inChannel(chan process confirmed(tx))
+
+    // A database fails when a channel is to be removed, so it is tried on a next block
+    bag.failingDeletes = 1
+    unrevoked.harness.inChannel(chan process CurrentBlockCount(lastBlock + 1L))
+    assertEquals(Vector.empty, bag.deleted)
+    unrevoked.harness.inChannel(chan process CurrentBlockCount(lastBlock + 2L))
+    unrevoked.harness.inChannel(chan process CurrentBlockCount(lastBlock + 3L))
+    assertEquals(Vector(theirAdd.channelId), bag.deleted)
+
+    // A peer tells its new address, and a channel which is still in memory is stored with it: it is removed once again
+    unrevoked.harness.inChannel(chan process unrevoked.ours.remoteInfo)
+    assertEquals(Some(chan.data), stored)
+    unrevoked.harness.inChannel(chan process CurrentBlockCount(lastBlock + 4L))
+    unrevoked.harness.inChannel(chan process CurrentBlockCount(lastBlock + 5L))
+    assertEquals(Vector(theirAdd.channelId, theirAdd.channelId), bag.deleted)
   }
 }
