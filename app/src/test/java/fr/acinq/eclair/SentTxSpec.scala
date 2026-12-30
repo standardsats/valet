@@ -390,6 +390,30 @@ class SentTxSpec {
     }
   }
 
+  // Its coins would be reserved forever otherwise: such a tx has a final sequence, and a server may never take it
+  @Test
+  def fundingTxWhichIsNotSeenCanBeCancelled: Unit = withNetwork("a", "b", "c") { (network, servers) =>
+    withApp(network, servers) { app =>
+      val fundingScript = Script.write(Script.pay2wsh(Script.pay2wpkh(Crypto.PrivateKey(ByteVector32.One).publicKey)))
+      val tx = await(app.wallet.makeFundingTx(fundingScript, Satoshi(150000L), normalRate)).tx
+      assertEquals(Left(ElectrumWallet.RBF_DISABLED), await(app.wallet.makeRBFReroute(tx, bumpedRate, ownScript(2))).result)
+
+      servers.foreach(_.behaviour = Discards)
+      assertTrue(await(app.wallet broadcast tx))
+      app.awaitStatus(tx, SentTx.NOT_SEEN)
+      // A channel depends on its txid, so it can not be boosted
+      assertEquals(Left(ElectrumWallet.RBF_DISABLED), await(app.wallet.makeRBFBump(tx, bumpedRate)).result)
+
+      servers.foreach(_.behaviour = Honest)
+      val cancel = await(app.wallet.makeRBFReroute(tx, bumpedRate, ownScript(2))).result.right.get.tx
+      assertEquals(spent(tx), spent(cancel))
+      assertTrue(await(app.wallet broadcast cancel))
+      app.awaitSettled(cancel)
+      assertEquals(List(cancel), app.sent.map(_._1))
+      assertEquals(Satoshi(300000L) - (cancel.txIn.map(txIn => fundingTx.txOut(txIn.outPoint.index.toInt).amount).sum - cancel.txOut.map(_.amount).sum), app.data.balance)
+    }
+  }
+
   // Servers have dropped a tx from their mempools: a wallet sends it again, and its coins are not used for anything else
   @Test
   def droppedPaymentIsSentAgain: Unit = withNetwork("a", "b", "c") { (network, servers) =>

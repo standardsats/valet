@@ -929,9 +929,10 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
 
         case info: TxInfo =>
           val amount = if (info.isIncoming) info.receivedSat.toMilliSatoshi else info.sentSat.toMilliSatoshi
-          // Same rule as in wallet: a tx which does not signal RBF (a channel funding tx) can not be replaced
+          // Same rule as in wallet: a tx which does not signal RBF (a channel funding tx) can not be replaced, but it can be cancelled if nobody has it
           val signalsRBF = info.tx.txIn.forall(_.sequence <= EclairWallet.OPT_IN_FULL_RBF)
           val canRBF = !info.isIncoming && !info.isDoubleSpent && info.depth < 1 && info.description.rbf.isEmpty && info.description.cpfpOf.isEmpty && signalsRBF
+          val canCancelNotSeen = !info.isIncoming && !info.isDoubleSpent && info.description.rbf.isEmpty && info.description.cpfpOf.isEmpty && sentTxStatus(info).contains(SentTx.NOT_SEEN)
           val canCPFP = info.isIncoming && !info.isDoubleSpent && info.depth < 1 && info.description.rbf.isEmpty && info.description.canBeCPFPd
           val isFromSigningWallet = LNParams.chainWallets.findByPubKey(info.pubKey).exists(_.isSigning)
           val isRbfCancel = info.description.rbf.exists(_.mode == TxDescription.RBF_CANCEL)
@@ -951,7 +952,7 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
 
           if (sentTxStatus(info) contains SentTx.NOT_SEEN) addFlowChip(extraInfo, getString(tx_send_again), R.drawable.border_yellow, _ => self sendAgain info)
           if (isFromSigningWallet && canCPFP) addFlowChip(extraInfo, getString(dialog_boost), R.drawable.border_yellow, _ => self boostCPFP info)
-          if (isFromSigningWallet && canRBF) addFlowChip(extraInfo, getString(dialog_cancel), R.drawable.border_yellow, _ => self cancelRBF info)
+          if (isFromSigningWallet && (canRBF || canCancelNotSeen)) addFlowChip(extraInfo, getString(dialog_cancel), R.drawable.border_yellow, _ => self cancelRBF info)
           if (isFromSigningWallet && canRBF) addFlowChip(extraInfo, getString(dialog_boost), R.drawable.border_yellow, _ => self boostRBF info)
 
         case info: RelayedPreimageInfo =>

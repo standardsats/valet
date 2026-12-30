@@ -377,6 +377,7 @@
     <string name="ln_info_close_coop">Спільне закриття</string>
     <string name="ln_info_close_local">Примусово закрито локально</string>
     <string name="ln_info_close_remote">Примусово закрито віддалено</string>
+    <string name="ln_info_tx_not_seen">На інших серверах немає транзакції, яка захищає ваші гроші в цьому каналі. Не закривайте застосунок: гаманець надсилає її знову з кожним новим блоком. Якщо ви використовуєте власний сервер Electrum, перевірте, що він працює.</string>
     <string name="ln_info_await_close">Очікування примусового закриття…</string>
     <string name="ln_info_shutdown">Закриття…</string>
     <string name="ln_info_opening">Відкриття…</string>

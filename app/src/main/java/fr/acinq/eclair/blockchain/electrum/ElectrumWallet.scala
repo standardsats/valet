@@ -36,7 +36,7 @@ class ElectrumWallet(client: ActorRef, chainSync: ActorRef, params: WalletParame
 
   def startCheck(sent: SentTx, isNew: Boolean, requester: Option[ActorRef]): Unit = {
     val (pool, timing, ec) = (client, checkTiming, context.dispatcher)
-    val check = context actorOf Props(new BroadcastCheck(sent.tx, sent.sentTo, isNew, pool, timing)(ec))
+    val check = context actorOf Props(new BroadcastCheck(sent.tx :: Nil, sent.sentTo, isNew, toAll = false, pool, timing)(ec))
     checks += check -> RunningCheck(sent.tx, isNew, requester)
     context watch check
   }
@@ -360,7 +360,8 @@ class ElectrumWallet(client: ActorRef, chainSync: ActorRef, params: WalletParame
       stay replying data.spendAll(publicKeyScript, pubKeyScriptToAmount, inUtxos, extraOutUtxos, feeRatePerKw, params.dustLimit, sequenceFlag)
 
     case Event(bump: RBFBump, data) if bump.tx.txIn.forall(_.sequence <= OPT_IN_FULL_RBF) => stay replying data.rbfBump(bump, params.dustLimit)
-    case Event(reroute: RBFReroute, data) if reroute.tx.txIn.forall(_.sequence <= OPT_IN_FULL_RBF) => stay replying data.rbfReroute(reroute, params.dustLimit)
+    // A funding tx does not signal RBF, but if nobody has it then nothing else can release its coins
+    case Event(reroute: RBFReroute, data) if reroute.tx.txIn.forall(_.sequence <= OPT_IN_FULL_RBF) || data.isNotSeen(reroute.tx.txid) => stay replying data.rbfReroute(reroute, params.dustLimit)
 
     case Event(_: RBFBump, _) => stay replying RBFResponse(RBF_DISABLED.asLeft)
     case Event(_: RBFReroute, _) => stay replying RBFResponse(RBF_DISABLED.asLeft)
@@ -552,6 +553,8 @@ case class ElectrumData(ewt: ElectrumWalletType, blockchain: Blockchain,
   lazy val waitingTxs: List[SentTx] = sentTxs.filterNot(sent => sent.status == SentTx.SEEN && isListed(sent.tx.txid))
 
   def isWaiting(txid: ByteVector32): Boolean = waitingTxs.exists(_.tx.txid == txid)
+
+  def isNotSeen(txid: ByteVector32): Boolean = sentTxs.exists(sent => sent.tx.txid == txid && sent.status == SentTx.NOT_SEEN)
 
   // A later tx is meant to replace an earlier one which spends the same coins
   lazy val currentSentTxs: List[SentTx] = sentTxs.tails.collect { case sent :: later if !later.exists(_ conflictsWith sent.tx) => sent }.toList

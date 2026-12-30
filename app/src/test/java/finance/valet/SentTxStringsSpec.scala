@@ -2,6 +2,7 @@ package finance.valet
 
 import fr.acinq.bitcoin._
 import fr.acinq.eclair.blockchain.electrum.SentTx
+import fr.acinq.eclair.channel.{DATA_CLOSING, LocalCommitPublished, RevokedCommitPublished}
 import org.junit.Assert._
 import org.junit.Test
 import scodec.bits.ByteVector
@@ -13,7 +14,7 @@ import scala.collection.JavaConverters._
 class SentTxStringsSpec {
   // Names of texts and how many values each of them has
   private val keys = Map("tx_state_checking" -> 0, "tx_state_not_seen" -> 0, "tx_state_seen" -> 0, "tx_send_again" -> 0, "tx_not_seen_explain" -> 1,
-    "tx_not_seen_reason" -> 1, "dialog_send_btc_paid_unseen" -> 1, "dialog_send_btc_pay_again" -> 0)
+    "tx_not_seen_reason" -> 1, "dialog_send_btc_paid_unseen" -> 1, "dialog_send_btc_pay_again" -> 0, "ln_info_tx_not_seen" -> 0)
 
   private lazy val resources: Path = {
     val fromModule = Paths.get("src/main/res")
@@ -47,6 +48,17 @@ class SentTxStringsSpec {
       // An explanation refers to a button by its name
       assertTrue(language, translated("tx_not_seen_explain") contains translated("tx_send_again"))
     }
+  }
+
+  @Test
+  def onlyClaimsWhichPeerCanTakeAreUrgent(): Unit = {
+    def tx(id: Int): Transaction = Transaction(2L, TxIn(OutPoint(ByteVector32.One, id), ByteVector.empty, 0L) :: Nil, Nil, 0L)
+    val revoked = RevokedCommitPublished(tx(1), claimMainOutputTx = Some(tx(2)), mainPenaltyTx = Some(tx(3)), htlcPenaltyTxs = tx(4) :: Nil, claimHtlcDelayedPenaltyTxs = tx(5) :: Nil)
+    val local = LocalCommitPublished(tx(6), claimMainDelayedOutputTx = Some(tx(7)), htlcSuccessTxs = tx(8) :: Nil, htlcTimeoutTxs = tx(9) :: Nil, claimHtlcDelayedTxs = tx(10) :: Nil)
+    val closing = DATA_CLOSING(commitments = null, waitingSince = 0L, localCommitPublished = Some(local), revokedCommitPublished = revoked :: Nil)
+    val urgent = (1 to 11).filter(id => ChanActivity.isUrgentTxNotSeen(closing, Set(tx(id).txid)))
+    assertEquals(Vector(3, 4, 5, 8, 9), urgent.toVector)
+    assertFalse(ChanActivity.isUrgentTxNotSeen(closing, Set.empty))
   }
 
   @Test

@@ -30,7 +30,7 @@ object TestElectrumNetwork {
 }
 
 // Servers which speak Electrum protocol. What an honest server gets is in a mempool of all of them, and what a dishonest one gets is only known to its operator
-class TestElectrumNetwork(tip: BlockHeader, tipHeight: Int, mined: Map[Transaction, Int]) {
+class TestElectrumNetwork(tip: BlockHeader, tipHeight: Int, @volatile var mined: Map[Transaction, Int]) {
   import TestElectrumNetwork._
 
   @volatile var mempool: Vector[Transaction] = Vector.empty

@@ -16,23 +16,28 @@ import scala.util.Random
 // Sends a tx and finds out if a network has it: a server which gets a tx may keep it and say that it is sent.
 // So other servers which did not get this tx from us are asked for it: they can not make it up without our signature.
 // If they do not have it then the same signed tx goes through one more server, it can not be paid twice this way.
-class BroadcastCheck(tx: Transaction, sentBefore: Set[String], isNew: Boolean, pool: ActorRef, timing: Timing)(implicit ec: ExecutionContext) extends Actor {
-  private val txid: ByteVector32 = tx.txid
+// A payment is a single tx which goes to one server first. Txs of channels have deadlines, so these go to all connected servers at once (`toAll`),
+// there may be hundreds of them, so they are looked for together: otherwise each of them would need connections of its own.
+class BroadcastCheck(txs: List[Transaction], sentBefore: Set[String], isNew: Boolean, toAll: Boolean, pool: ActorRef, timing: Timing)(implicit ec: ExecutionContext) extends Actor {
+  require(toAll || txs.size == 1, "Only txs of channels are checked together")
+
+  // Others are not known to have these yet
+  private var left: Map[ByteVector32, Transaction] = txs.map(tx => tx.txid -> tx).toMap
 
   // Operators of servers which got this tx from us, now or before: an answer of such a server proves nothing
   private var sentTo: Set[String] = sentBefore
-  // Operators of servers which have returned this tx, only used once there is no server left which did not get it from us
-  private var holders: Set[String] = Set.empty
+  // Operators of servers which have returned a tx, only used once there is no server left which did not get it from us
+  private var holders: Map[ByteVector32, Set[String]] = Map.empty.withDefaultValue(Set.empty)
 
   private var round: Int = if (isNew) FIRST_SERVER else LOOKUP_ONLY
-  private var target: Option[Connection] = None
+  private var targets: List[Connection] = Nil
   private var isTargetWanted: Boolean = false
   private var lastSentRound: Int = LOOKUP_ONLY
   // A server which has said that a tx is sent in a first round
   private var firstTaker: Option[Connection] = None
   private var isAnswered: Boolean = false
   // Why a tx may not get to a network, as a server says it
-  private var lastError: Option[Error] = None
+  private var lastErrors: Map[ByteVector32, Error] = Map.empty
 
   // Our own connections, these are needed when every server of a pool has got this tx from us or is of the same operator
   private var extras: Map[ActorRef, ElectrumServerAddress] = Map.empty
@@ -62,25 +67,26 @@ class BroadcastCheck(tx: Transaction, sentBefore: Set[String], isNew: Boolean, p
 
     case NoAnswer => reportAnswer(None)
 
-    case ElectrumClient.BroadcastTransactionResponse(_, errorOpt) if target.exists(_.client == sender) =>
+    case ElectrumClient.BroadcastTransactionResponse(tx, errorOpt) if targets.exists(_.client == sender) =>
       val problemOpt = errorOpt.filterNot(error => isTaken(error.message))
-      lastError = problemOpt orElse lastError
+      for (problem <- problemOpt) lastErrors += tx.txid -> problem
 
       problemOpt match {
-        case Some(error) if BroadcastResult.fromError(error).isInstanceOf[BroadcastResult.ExplicitRejected] => rejected(error)
+        // A server may be a block behind others or not have a parent tx yet, so a tx of a channel is looked for all the same
+        case Some(error) if !toAll && BroadcastResult.fromError(error).isInstanceOf[BroadcastResult.ExplicitRejected] => rejected(error)
         // Other errors do not tell if a tx has been sent
         case Some(_) => reportAnswer(None)
         case None =>
-          if (round == FIRST_SERVER) firstTaker = target
+          if (round == FIRST_SERVER && !toAll) firstTaker = targets.headOption
           reportAnswer(None)
-          if (isOnlyServer) ask(Lookup(round))
+          if (isOnlyServer) sender ! ElectrumClient.GetTransaction(tx.txid)
       }
 
-    case ElectrumClient.GetTransactionResponse(tx1, _) if tx1 == tx =>
+    case ElectrumClient.GetTransactionResponse(tx, _) if left.get(tx.txid).contains(tx) =>
       for (server <- known.get(sender)) {
-        holders += server.operator
+        holders += tx.txid -> (holders(tx.txid) + server.operator)
         val isIndependent = !sentTo.contains(server.operator)
-        if (isIndependent || !hasIndependentServers && holders.size >= holdersNeeded) finish(isSeen = true)
+        if (isIndependent || !hasIndependentServers && holders(tx.txid).size >= holdersNeeded) seen(tx.txid)
       }
 
     case ElectrumClient.ElectrumReady(_, _, _) if extras.contains(sender) && !readyExtras.contains(sender) =>
@@ -130,38 +136,42 @@ class BroadcastCheck(tx: Transaction, sentBefore: Set[String], isNew: Boolean, p
         later(timing.lookups.head + timing.lastAnswer, EndRound(round))
 
       case FIRST_SERVER => connections.master match {
-        case Some(master) => send(master, connections)
-        case None if isNew => reportAnswer(ElectrumWallet.NOT_CONNECTED.asSome)
-        case None => finish(isSeen = false)
+        case Some(_) if toAll => send(connections.all, connections)
+        case Some(master) => send(master :: Nil, connections)
+        case None if isNew && !toAll => reportAnswer(ElectrumWallet.NOT_CONNECTED.asSome)
+        case None => giveUp
       }
 
       // This may be asked for more than once while a server is being looked for
       case _ if lastSentRound == round =>
 
       case _ =>
-        val others = connections.all.filterNot(connection => target.exists(_.server.operator == connection.server.operator))
+        val others = connections.all.filterNot(connection => targets.exists(_.server.operator == connection.server.operator))
         others.find(connection => !sentTo.contains(connection.server.operator)) match {
-          case Some(connection) => send(connection, connections)
+          case Some(connection) => send(connection :: Nil, connections)
           case None if hasIndependentServers && extrasLeft > 0 =>
             isTargetWanted = true
             if (!hasExtras) openExtra(connections)
           case None => others.headOption match {
-            case Some(connection) => send(connection, connections)
-            case None => finish(isSeen = false)
+            case Some(connection) => send(connection :: Nil, connections)
+            case None => giveUp
           }
         }
     }
   }
 
-  private def send(to: Connection, connections: Connections): Unit = {
+  private def send(to: List[Connection], connections: Connections): Unit = {
     isTargetWanted = false
     lastSentRound = round
-    target = Some(to)
-    sentTo += to.server.operator
+    targets = to
+    sentTo ++= to.map(_.server.operator)
     remember(connections)
 
-    context.parent ! SentTo(txid, to.server.operator)
-    to.client ! ElectrumClient.BroadcastTransaction(tx)
+    // Parents go before their children, as these were given to us
+    for (tx <- txs if left contains tx.txid; connection <- to) {
+      context.parent ! SentTo(tx.txid, connection.server.operator)
+      connection.client ! ElectrumClient.BroadcastTransaction(tx)
+    }
 
     later(timing.answer, NoAnswer)
     for (delay <- timing.lookups) later(delay, Lookup(round))
@@ -173,7 +183,7 @@ class BroadcastCheck(tx: Transaction, sentBefore: Set[String], isNew: Boolean, p
     remember(connections)
     val independent = connections.all.filterNot(connection => sentTo contains connection.server.operator)
     val asked = if (hasIndependentServers) independent else connections.all
-    for (connection <- asked) connection.client ! ElectrumClient.GetTransaction(txid)
+    for (connection <- asked; txid <- left.keys) connection.client ! ElectrumClient.GetTransaction(txid)
     openExtraIfNeeded(connections)
   }
 
@@ -201,30 +211,37 @@ class BroadcastCheck(tx: Transaction, sentBefore: Set[String], isNew: Boolean, p
     case FIRST_SERVER if isNew => reportAnswer(Some(error))
     // Another server has taken it before, so it may still be out there
     case FIRST_SERVER => endRound
-    case _ => finish(isSeen = false)
+    case _ => giveUp
   }
 
   private def endRound: Unit = {
     val isLast = round == SECOND_SERVER || round == FIRST_SERVER && isOnlyServer
-    if (isLast) finish(isSeen = false) else {
+    if (isLast) giveUp else {
       round += 1
       ask(StartRound(round))
     }
   }
 
-  // A sender waits for this one only, it does not wait for a result of a check
+  // One who sends a payment waits for this one only, not for a result of a check. Nobody waits for txs of channels
   private def reportAnswer(error: Option[Error]): Unit = {
-    if (!isAnswered) context.parent ! Answer(txid, error)
+    if (!isAnswered && !toAll) context.parent ! Answer(txs.head.txid, error)
     isAnswered = true
     if (error.isDefined) context stop self
   }
 
-  private def finish(isSeen: Boolean): Unit = {
+  private def seen(txid: ByteVector32): Unit = {
     // Others may have a tx before a server which has got it from us gives an answer
     reportAnswer(None)
     // Others have it only after it was sent through a second server, so a first one kept it
-    if (isSeen && round == SECOND_SERVER) for (taker <- firstTaker) pool ! ReplaceMaster(taker.client)
-    context.parent ! Result(txid, isSeen, if (isSeen) None else lastError)
+    if (round == SECOND_SERVER) for (taker <- firstTaker) pool ! ReplaceMaster(taker.client)
+    context.parent ! Result(txid, isSeen = true, None)
+    left -= txid
+    if (left.isEmpty) context stop self
+  }
+
+  private def giveUp: Unit = {
+    reportAnswer(None)
+    for (txid <- left.keys) context.parent ! Result(txid, isSeen = false, lastErrors get txid)
     context stop self
   }
 }

@@ -3,6 +3,7 @@ package fr.acinq.eclair
 import akka.actor.{Actor, ActorRef, ActorSystem, Props}
 import fr.acinq.bitcoin.{Block, BlockHeader, ByteVector32, OutPoint, Satoshi, Transaction, TxIn, TxOut}
 import fr.acinq.eclair.blockchain.electrum.ElectrumClient._
+import fr.acinq.eclair.blockchain.electrum.ElectrumClientPool.{Connection, Connections, ElectrumServerAddress, GetConnections}
 import fr.acinq.eclair.blockchain.electrum.{Blockchain, ElectrumClientPool, ElectrumWatcher}
 import fr.acinq.eclair.blockchain.{CurrentBlockCount, PublishAsap, TxConfirmedAt, WatchConfirmed, WatchEventConfirmed}
 import fr.acinq.eclair.channel.BITCOIN_FUNDING_DEPTHOK
@@ -18,6 +19,7 @@ import scala.concurrent.duration._
 class ValidatedHeightSpec {
   val regtestHash: ByteVector32 = Block.RegtestGenesisBlock.hash
   val address: InetSocketAddress = new InetSocketAddress("127.0.0.1", 50001)
+  val server: ElectrumServerAddress = ElectrumServerAddress(address, SSL.DECIDE)
 
   val fundingTx: Transaction = Transaction(version = 2, txIn = TxIn(OutPoint(ByteVector32.One, 0), ByteVector.empty, 0L) :: Nil, txOut = TxOut(Satoshi(100000L), hex"0020" ++ ByteVector.fill(32)(1)) :: Nil, lockTime = 0L)
   // It can get into a block after height 4
@@ -42,6 +44,9 @@ class ValidatedHeightSpec {
     val ref: ActorRef = system.actorOf(Props(new Actor {
       def receive: Receive = {
         case _: AddStatusListener => ()
+        // This is the only server which a watcher knows about, it is asked for a tx which it has got once in a while
+        case GetConnections(ctx) => sender ! Connections(Some(Connection(self, server)), Nil, Set(server), ctx)
+        case GetTransaction(_, None) => ()
         case message => messages.put(message)
       }
     }))

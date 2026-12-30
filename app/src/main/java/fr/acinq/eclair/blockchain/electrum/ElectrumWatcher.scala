@@ -17,17 +17,20 @@
 package fr.acinq.eclair.blockchain.electrum
 
 
-import akka.actor.{Actor, ActorLogging, ActorRef, Stash, Terminated}
+import akka.actor.{Actor, ActorLogging, ActorRef, OneForOneStrategy, Props, Stash, SupervisorStrategy, Terminated}
 import fr.acinq.bitcoin.{BlockHeader, ByteVector32, Satoshi, Script, ScriptFlags, Transaction}
 import fr.acinq.eclair.blockchain._
 import fr.acinq.eclair.blockchain.electrum.Blockchain.RETARGETING_PERIOD
 import fr.acinq.eclair.blockchain.electrum.ElectrumClient.computeScriptHash
+import fr.acinq.eclair.blockchain.electrum.ElectrumWatcher.{ChannelTxsNotSeen, CheckPublished, PublishedTx, RunningCheck}
 import fr.acinq.eclair.blockchain.electrum.db.HeaderDb
 import fr.acinq.eclair.channel.{BITCOIN_FUNDING_DEPTHOK, BITCOIN_PARENT_TX_CONFIRMED}
 import fr.acinq.eclair.transactions.Scripts
 import scodec.bits.ByteVector
 
+import scala.annotation.tailrec
 import scala.collection.immutable.{Queue, SortedMap}
+import scala.concurrent.duration._
 import scala.util.Try
 
 
@@ -59,7 +62,7 @@ class ElectrumWatcher(client: ActorRef, chainSync: ActorRef, headerDb: HeaderDb)
 
   def receive: Receive = disconnected(Set.empty, Queue.empty, SortedMap.empty, Queue.empty)
 
-  def disconnected(watches: Set[Watch], publishQueue: Queue[PublishAsap], block2tx: SortedMap[Long, Seq[Transaction]], getTxQueue: Queue[(GetTxWithMeta, ActorRef)]): Receive = {
+  def disconnected(watches: Set[Watch], publishQueue: Queue[PublishAsap], block2tx: SortedMap[Long, Seq[Transaction]], getTxQueue: Queue[(GetTxWithMeta, ActorRef)]): Receive = withChecks {
     case blockchain1: Blockchain => onChain(blockchain1)
     case ElectrumClient.ElectrumReady(_, _, _) =>
       client ! ElectrumClient.HeaderSubscription(self)
@@ -71,13 +74,16 @@ class ElectrumWatcher(client: ActorRef, chainSync: ActorRef, headerDb: HeaderDb)
       // A timelock may have ended while we were not connected, a tx which waited for that is published now and not on a next block
       val toPublish = block2tx.filterKeys(_ <= height)
       toPublish.values.flatten.foreach(publish)
-      context become running(height, tip, Set(), Map(), block2tx -- toPublish.keys, Queue.empty ++ toPublish.values.flatten)
+      // Txs which are not seen yet are sent through this server too
+      if (published.nonEmpty) planCheck
+      context become running(height, tip, Set(), Map(), block2tx -- toPublish.keys)
+    case CheckPublished => isCheckPlanned = false
     case watch: Watch => context become disconnected(watches + watch, publishQueue, block2tx, getTxQueue)
     case publish: PublishAsap => context become disconnected(watches, publishQueue :+ publish, block2tx, getTxQueue)
     case getTx: GetTxWithMeta => context become disconnected(watches, publishQueue, block2tx, getTxQueue :+ (getTx, sender))
   }
 
-  def running(height: Int, tip: BlockHeader, watches: Set[Watch], scriptHashStatus: Map[ByteVector32, String], block2tx: SortedMap[Long, Seq[Transaction]], sent: Queue[Transaction]): Receive = {
+  def running(height: Int, tip: BlockHeader, watches: Set[Watch], scriptHashStatus: Map[ByteVector32, String], block2tx: SortedMap[Long, Seq[Transaction]]): Receive = withChecks {
     case blockchain1: Blockchain =>
       onChain(blockchain1)
       val (newheight, newtip) = validatedTip(tip)
@@ -90,7 +96,8 @@ class ElectrumWatcher(client: ActorRef, chainSync: ActorRef, headerDb: HeaderDb)
         }
         val toPublish = block2tx.filterKeys(_ <= newheight)
         toPublish.values.flatten.foreach(publish)
-        context become running(newheight, newtip, watches, scriptHashStatus, block2tx -- toPublish.keys, sent ++ toPublish.values.flatten)
+        if (published.nonEmpty) planCheck
+        context become running(newheight, newtip, watches, scriptHashStatus, block2tx -- toPublish.keys)
       }
 
     // Chain sync gets the same header, validates it and then gives us a new chain: a new tip is taken from there
@@ -103,18 +110,18 @@ class ElectrumWatcher(client: ActorRef, chainSync: ActorRef, headerDb: HeaderDb)
       log.info(s"added watch-spent on output=$txid:$outputIndex scriptHash=$scriptHash")
       client ! ElectrumClient.ScriptHashSubscription(scriptHash, self)
       context.watch(watch.replyTo)
-      context become running(height, tip, watches + watch, scriptHashStatus, block2tx, sent)
+      context become running(height, tip, watches + watch, scriptHashStatus, block2tx)
 
     case watch@WatchConfirmed(_, txid, publicKeyScript, _, _) =>
       val scriptHash = computeScriptHash(publicKeyScript)
       log.info(s"added watch-confirmed on txid=$txid scriptHash=$scriptHash")
       client ! ElectrumClient.ScriptHashSubscription(scriptHash, self)
       context.watch(watch.replyTo)
-      context become running(height, tip, watches + watch, scriptHashStatus, block2tx, sent)
+      context become running(height, tip, watches + watch, scriptHashStatus, block2tx)
 
     case Terminated(actor) =>
       val watches1 = watches.filterNot(_.replyTo == actor)
-      context become running(height, tip, watches1, scriptHashStatus, block2tx, sent)
+      context become running(height, tip, watches1, scriptHashStatus, block2tx)
 
     case ElectrumClient.ScriptHashSubscriptionResponse(scriptHash, status) =>
       scriptHashStatus.get(scriptHash) match {
@@ -124,7 +131,7 @@ class ElectrumWatcher(client: ActorRef, chainSync: ActorRef, headerDb: HeaderDb)
           log.info(s"new status=$status for scriptHash=$scriptHash")
           client ! ElectrumClient.GetScriptHashHistory(scriptHash)
       }
-      context become running(height, tip, watches, scriptHashStatus + (scriptHash -> status), block2tx, sent)
+      context become running(height, tip, watches, scriptHashStatus + (scriptHash -> status), block2tx)
 
     case ElectrumClient.GetScriptHashHistoryResponse(_, history) =>
       // we retrieve the transaction before checking watches
@@ -164,7 +171,9 @@ class ElectrumWatcher(client: ActorRef, chainSync: ActorRef, headerDb: HeaderDb)
           None
       }.flatten
 
-      context become running(height, tip, watches -- watchSpentTriggered -- watchConfirmedTriggered, scriptHashStatus, block2tx, sent)
+      // A proof tells if a tx which we publish, or another one which spends the same output, is in a block
+      if (item.height > 0 && published.exists(sent => sent.tx.txid == tx.txid || ElectrumWatcher.isConflict(sent.tx, tx))) client ! ElectrumClient.GetMerkle(tx.txid, item.height, Some(tx))
+      context become running(height, tip, watches -- watchSpentTriggered -- watchConfirmedTriggered, scriptHashStatus, block2tx)
 
     case response @ ElectrumClient.GetMerkleResponse(tx_hash, _, txheight, pos, Some(tx: Transaction)) => headerAt(txheight) match {
       case Some(header) if header.hashMerkleRoot == response.root =>
@@ -175,7 +184,8 @@ class ElectrumWatcher(client: ActorRef, chainSync: ActorRef, headerDb: HeaderDb)
             channel ! WatchEventConfirmed(event, TxConfirmedAt(txheight.toInt, tx), pos)
             w
         }
-        context become running(height, tip, watches -- triggered, scriptHashStatus, block2tx, sent)
+        forgetSettled(tx)
+        context become running(height, tip, watches -- triggered, scriptHashStatus, block2tx)
 
       case Some(_) =>
         // The watch stays, its history and proof are asked for again on a next block
@@ -210,10 +220,9 @@ class ElectrumWatcher(client: ActorRef, chainSync: ActorRef, headerDb: HeaderDb)
       } else if (cltvTimeout > height) {
         log.info(s"delaying publication of txid=${tx.txid} until block=$cltvTimeout (curblock=$height)")
         val block2tx1 = block2tx.updated(cltvTimeout, block2tx.getOrElse(cltvTimeout, Seq.empty[Transaction]) :+ tx)
-        context become running(height, tip, watches, scriptHashStatus, block2tx1, sent)
+        context become running(height, tip, watches, scriptHashStatus, block2tx1)
       } else {
         publish(tx)
-        context become running(height, tip, watches, scriptHashStatus, block2tx, sent :+ tx)
       }
 
     case WatchEventConfirmed(BITCOIN_PARENT_TX_CONFIRMED(tx), _, _) =>
@@ -222,32 +231,118 @@ class ElectrumWatcher(client: ActorRef, chainSync: ActorRef, headerDb: HeaderDb)
       if (cltvTimeout > height) {
         log.info(s"delaying publication of txid=${tx.txid} until block=$cltvTimeout (curblock=$height)")
         val block2tx1 = block2tx.updated(cltvTimeout, block2tx.getOrElse(cltvTimeout, Seq.empty) :+ tx)
-        context become running(height, tip, watches, scriptHashStatus, block2tx1, sent)
+        context become running(height, tip, watches, scriptHashStatus, block2tx1)
       } else {
         publish(tx)
-        context become running(height, tip, watches, scriptHashStatus, block2tx, sent :+ tx)
       }
 
-    case ElectrumClient.BroadcastTransactionResponse(tx, error_opt) =>
-      error_opt match {
-        case None => log.info(s"broadcast succeeded for txid=${tx.txid} tx={}", tx)
-        case Some(error) if ElectrumWatcher.isInChain(error.message) => log.info(s"broadcast ignored for txid=${tx.txid} tx={} (tx was already in blockchain)", tx)
-        case Some(error) => log.error(s"broadcast failed for txid=${tx.txid} tx=$tx with error=$error")
-      }
-      context become running(height, tip, watches, scriptHashStatus, block2tx, sent diff Seq(tx))
+    case CheckPublished =>
+      isCheckPlanned = false
+      startChecks(height)
 
     case ElectrumClient.ElectrumDisconnected =>
       // we remember watches and keep track of tx that have not yet been published
-      // we also re-send the txes that we previously sent but hadn't yet received the confirmation
-      context become disconnected(watches, sent.map(PublishAsap), block2tx, Queue.empty)
+      // txs which are published and not seen yet are kept too, these are sent again once we are connected
+      context become disconnected(watches, Queue.empty, block2tx, Queue.empty)
+  }
+
+  // PUBLISHING
+
+  def checkTiming: BroadcastCheck.Timing = BroadcastCheck.DEFAULT_TIMING
+
+  // There is nothing to restart: txs of a check which has failed are checked again on a next block
+  override val supervisorStrategy: SupervisorStrategy = OneForOneStrategy(loggingEnabled = false) { case _ => SupervisorStrategy.stop }
+
+  // These are not known to be in a network yet: a server may say that a tx is sent and keep it, and a peer can take our money if a deadline is missed
+  private var published: Vector[PublishedTx] = Vector.empty
+  private var checks: Map[ActorRef, RunningCheck] = Map.empty
+  private var isCheckPlanned: Boolean = false
+  private var notSeenTxids: Set[ByteVector32] = Set.empty
+
+  private def validatedHeight: Int = blockchainOpt.flatMap(_.bestchain.lastOption).map(_.height).getOrElse(0)
+
+  // Checks go on while we are not connected: they have connections of their own
+  private def withChecks(receive: Receive): Receive = checkReports orElse receive
+
+  private def checkReports: Receive = {
+    case BroadcastCheck.SentTo(txid, operator) =>
+      published = published.map(sent => if (sent.tx.txid == txid) sent.copy(sentTo = sent.sentTo + operator) else sent)
+
+    case BroadcastCheck.Result(txid, true, _) =>
+      log.info(s"txid=$txid is seen by other servers")
+      published = published.filterNot(_.tx.txid == txid)
+      tellNotSeen
+
+    case BroadcastCheck.Result(txid, false, errorOpt) =>
+      log.warning(s"txid=$txid is not seen by other servers, error=$errorOpt")
+      published = published.map(sent => if (sent.tx.txid == txid) sent.copy(isNotSeen = true) else sent)
+      tellNotSeen
+
+    case Terminated(check) if checks.contains(check) =>
+      // A block has come while these txs were looked for, so it is time to send them again
+      val isBlockMissed = validatedHeight > checks(check).height && published.exists(checks(check).txids contains _.tx.txid)
+      if (isBlockMissed) planCheck
+      checks -= check
   }
 
   def publish(tx: Transaction): Unit = {
-    client ! ElectrumClient.BroadcastTransaction(tx)
+    if (!published.exists(_.tx.txid == tx.txid)) published :+= PublishedTx(tx)
+    planCheck
+  }
+
+  // A channel gives its txs one by one, so there is a short wait to have all of them checked together
+  private def planCheck: Unit = if (!isCheckPlanned) {
+    context.system.scheduler.scheduleOnce(100.millis, self, CheckPublished)(context.dispatcher)
+    isCheckPlanned = true
+  }
+
+  private def startChecks(height: Int): Unit = {
+    published = published.map(sent => if (sent.since == 0) sent.copy(since = height) else sent)
+    val waiting = published.filterNot(sent => checks.values.exists(_.txids contains sent.tx.txid))
+    val (again, first) = waiting.partition(_.isNotSeen)
+
+    for ((txs, isNew) <- Seq(first -> true, again -> false) if txs.nonEmpty) {
+      val (sentTo, timing, ec) = (txs.flatMap(_.sentTo).toSet, checkTiming, context.dispatcher)
+      val check = context actorOf Props(new BroadcastCheck(txs.map(_.tx).toList, sentTo, isNew, toAll = true, client, timing)(ec))
+      checks += check -> RunningCheck(txs.map(_.tx.txid).toSet, height)
+      context watch check
+    }
+  }
+
+  // A block has this tx, so there is no need to publish it, or anything which spends the same outputs or depends on a tx which does
+  private def forgetSettled(mined: Transaction): Unit = {
+    @tailrec
+    def withChildren(txids: Set[ByteVector32]): Set[ByteVector32] = {
+      val children = published.map(_.tx).filter(_.txIn.exists(txids contains _.outPoint.txid)).map(_.txid)
+      if (children forall txids.contains) txids else withChildren(txids ++ children)
+    }
+
+    val lost = withChildren(published.map(_.tx).filter(ElectrumWatcher.isConflict(_, mined)).map(_.txid).toSet)
+    published = published.filterNot(sent => sent.tx.txid == mined.txid || lost.contains(sent.tx.txid))
+    tellNotSeen
+  }
+
+  // It is normal for a tx to get to others in a while, so there is no alarm until a block comes
+  private def tellNotSeen: Unit = {
+    val txids = published.filter(sent => sent.isNotSeen && sent.since > 0 && validatedHeight > sent.since).map(_.tx.txid).toSet
+    if (txids != notSeenTxids) context.system.eventStream publish ChannelTxsNotSeen(txids)
+    notSeenTxids = txids
   }
 }
 
 object ElectrumWatcher {
+  case object CheckPublished
+
+  // A tx of a channel, `since` is a height at which it was published or zero if a height was not known then
+  case class PublishedTx(tx: Transaction, sentTo: Set[String] = Set.empty, since: Int = 0, isNotSeen: Boolean = false)
+
+  case class RunningCheck(txids: Set[ByteVector32], height: Int)
+
+  // All txs of channels which are still not seen after a block, it is published each time this changes
+  case class ChannelTxsNotSeen(txids: Set[ByteVector32])
+
+  def isConflict(tx: Transaction, other: Transaction): Boolean = tx.txid != other.txid && tx.txIn.map(_.outPoint).exists(other.txIn.map(_.outPoint).contains)
+
   // Older Bitcoin Core says "Transaction already in block chain", newer says "Transaction outputs already in utxo set"
   def isInChain(errorMessage: String): Boolean = {
     val message = errorMessage.toLowerCase

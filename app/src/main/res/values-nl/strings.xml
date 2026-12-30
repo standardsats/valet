@@ -403,6 +403,7 @@
     <string name="ln_info_close_coop">Coöperatief sluiten</string>
     <string name="ln_info_close_local">Lokaal geforceerd afgesloten</string>
     <string name="ln_info_close_remote">Op een afstand geforceerd afgesloten</string>
+    <string name="ln_info_tx_not_seen">Andere servers hebben een transactie niet die uw geld in dit kanaal beschermt. Houd de app open: de portemonnee verzendt deze opnieuw bij elk nieuw blok. Als u een eigen Electrum-server gebruikt, controleer dan of die werkt.</string>
     <string name="ln_info_await_close">Wachtende op geforceerd afsluiten&#8230;</string>
     <string name="ln_info_shutdown">Afsluitende&#8230;</string>
     <string name="ln_info_opening">Openende&#8230;</string>

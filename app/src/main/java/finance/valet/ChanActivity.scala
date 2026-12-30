@@ -39,6 +39,12 @@ object ChanActivity {
   val ZeroconfFeatureBit = 50
   val SpliceFeatureBit = 62
 
+  // Txs which only get our own balance back may wait, a peer can not take it
+  def isUrgentTxNotSeen(data: ChannelData, notSeenTxids: Set[ByteVector32]): Boolean = data match {
+    case closing: DATA_CLOSING => closing.urgentTxs.exists(tx => notSeenTxids contains tx.txid)
+    case _ => false
+  }
+
   def commitmentBadge(features: ChannelFeatures): (Int, Int) = features.channelType_opt match {
     case Some(ChannelTypes.AnchorOutputsZeroFeeHtlcTx) => chan_commitment_zero_fee_anchors -> R.drawable.border_green
     case Some(ChannelTypes.AnchorOutputs) => chan_commitment_anchors -> R.drawable.border_yellow
@@ -212,7 +218,9 @@ class ChanActivity extends ChanErrorHandlerActivity with ChoiceReceiver with Has
 
         channelCard setOnClickListener bringChanOptions(normalChanActions.take(2), cs)
         visibleExcept(R.id.progressBars,R.id.fiatValue, R.id.serverRate, R.id.canReceive, R.id.canSend)
-        extraInfoText.setText(getString(closeInfoRes).html)
+        val isUrgentTxNotSeen = ChanActivity.isUrgentTxNotSeen(chan.data, WalletApp.notSeenChannelTxids)
+        val warning = if (isUrgentTxNotSeen) s"<br><br><b>${getString(ln_info_tx_not_seen)}</b>" else new String
+        extraInfoText.setText(s"${getString(closeInfoRes)}$warning".html)
         setVis(isVisible = true, extraInfoText)
       }
 

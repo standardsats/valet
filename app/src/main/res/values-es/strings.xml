@@ -412,6 +412,7 @@
     <string name="ln_info_close_coop">Cierre cooperativo</string>
     <string name="ln_info_close_local">Cierre forzoso local</string>
     <string name="ln_info_close_remote">Cierre forzoso remoto</string>
+    <string name="ln_info_tx_not_seen">Otros servidores no tienen una transacción que protege su dinero en este canal. Mantenga la aplicación abierta: la billetera la envía de nuevo con cada bloque. Si usa su propio servidor Electrum, compruebe que funciona.</string>
     <string name="ln_info_await_close">Esperando cierre forzoso&#8230;</string>
     <string name="ln_info_shutdown">Cerrando&#8230;</string>
     <string name="ln_info_opening">Abriendo&#8230;</string>

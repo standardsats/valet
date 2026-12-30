@@ -209,6 +209,12 @@ final case class DATA_CLOSING(commitments: NormalCommits, waitingSince: Long, mu
       futureRemoteCommitPublished.toList.flatMap(rcp => rcp.claimHtlcSuccessTxs ++ rcp.claimHtlcTimeoutTxs) ++
       localCommitPublished.toList.flatMap(lcp => lcp.claimHtlcDelayedTxs ++ lcp.htlcSuccessTxs ++ lcp.htlcTimeoutTxs)
 
+  // A peer can take what these txs take: HTLCs after a timelock, or everything in an old state once its delay is over
+  lazy val urgentTxs: Seq[Transaction] =
+    localCommitPublished.toList.flatMap(lcp => lcp.htlcSuccessTxs ++ lcp.htlcTimeoutTxs) ++
+      (remoteCommitPublished ++ nextRemoteCommitPublished ++ futureRemoteCommitPublished).flatMap(rcp => rcp.claimHtlcSuccessTxs ++ rcp.claimHtlcTimeoutTxs) ++
+      revokedCommitPublished.flatMap(rev => rev.mainPenaltyTx.toList ++ rev.htlcPenaltyTxs ++ rev.claimHtlcDelayedPenaltyTxs)
+
   lazy val forceCloseCommitPublished: Option[ForceCloseCommitPublished] = {
     // We must select a single candidate here because its delayed refunds will be displayed to user, so we can't show a total sum of all possible refunds
     val candidates = localCommitPublished ++ remoteCommitPublished ++ nextRemoteCommitPublished ++ futureRemoteCommitPublished ++ revokedCommitPublished
