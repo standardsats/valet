@@ -459,6 +459,7 @@
     <string name="tx_rbf_err_rbf_disabled">Kan deze transactie geen boost geven omdat de RBF-vlag is ervan uitgezet</string>
     <string name="tx_rbf_err_foreign_inputs">Kan deze transactie geen boost geven omdat het inputs bevat die niet tot deze portemonnee behoren</string>
     <string name="tx_rbf_err_parents_missing">Kan deze transactie geen boost geven omdat de ouders ervan in deze portemonnee ontbreken</string>
+    <string name="tx_rbf_err_forged">Kan deze transactie geen boost geven omdat de handtekening ongeldig is: ze is niet door deze portemonnee verzonden</string>
     <string name="fiat_wallet">Fiat</string>
     <string name="fiat_wallet_usd">USD</string>
     <string name="fiat_wallet_eur">EUR</string>

@@ -245,9 +245,12 @@ object ElectrumWatcher {
   val CONSENSUS_SCRIPT_FLAGS: Int = ScriptFlags.SCRIPT_VERIFY_P2SH | ScriptFlags.SCRIPT_VERIFY_DERSIG | ScriptFlags.SCRIPT_VERIFY_NULLDUMMY |
     ScriptFlags.SCRIPT_VERIFY_CHECKLOCKTIMEVERIFY | ScriptFlags.SCRIPT_VERIFY_CHECKSEQUENCEVERIFY | ScriptFlags.SCRIPT_VERIFY_WITNESS
 
-  def spendsOutput(tx: Transaction, inputIndex: Int, publicKeyScript: ByteVector, amount: Satoshi): Boolean = Try {
+  // A valid signature is needed all the same, but it may be encoded in a loose way: this was allowed before BIP66, so old mined txs may have it
+  val LOOSE_SCRIPT_FLAGS: Int = ScriptFlags.SCRIPT_VERIFY_P2SH | ScriptFlags.SCRIPT_VERIFY_WITNESS
+
+  def spendsOutput(tx: Transaction, inputIndex: Int, publicKeyScript: ByteVector, amount: Satoshi, scriptFlags: Int = CONSENSUS_SCRIPT_FLAGS): Boolean = Try {
     val txIn = tx.txIn(inputIndex)
-    val runner = new Script.Runner(Script.Context(tx, inputIndex, amount), CONSENSUS_SCRIPT_FLAGS)
+    val runner = new Script.Runner(Script.Context(tx, inputIndex, amount), scriptFlags)
     runner.verifyScripts(txIn.signatureScript, publicKeyScript, txIn.witness)
   } getOrElse false
 

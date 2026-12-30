@@ -1,13 +1,14 @@
 package fr.acinq.eclair
 
-import akka.actor.{Actor, ActorRef, ActorSystem, Props}
+import akka.actor.{Actor, ActorRef, ActorSystem, Props, Terminated}
 import fr.acinq.bitcoin.DeterministicWallet.{derivePublicKey, generate}
 import fr.acinq.bitcoin._
 import fr.acinq.eclair.blockchain.EclairWallet
 import fr.acinq.eclair.blockchain.bitcoind.rpc.{JsonRPCRequest, JsonRPCResponse}
 import fr.acinq.eclair.blockchain.electrum.ElectrumClient._
-import fr.acinq.eclair.blockchain.electrum.ElectrumWallet.TransactionReceived
+import fr.acinq.eclair.blockchain.electrum.ElectrumWallet.{FORGED_TX, TransactionReceived}
 import fr.acinq.eclair.blockchain.electrum._
+import fr.acinq.eclair.blockchain.electrum.db.sqlite.SqliteWalletDb.persistentDataCodec
 import fr.acinq.eclair.blockchain.electrum.db.{CompleteChainWalletInfo, HeaderDb, SigningWallet, WalletDb}
 import fr.acinq.eclair.blockchain.fee.FeeratePerKw
 import org.json4s.JsonAST._
@@ -21,7 +22,7 @@ import scala.concurrent.{Await, Future}
 import scala.util.Try
 
 // An Electrum server gets a tx which a user sends, keeps it, and lists a tx of its own instead. That tx spends the same coins, but pays to
-// an attacker. Its signature is not valid, so it can never be confirmed, but a fee bump of it is signed by a wallet and can be.
+// an attacker. Its signature is not valid, so it can never be confirmed, but a fee bump of it would be signed by a wallet and could be.
 // This was used against users of Electrum: https://github.com/spesmilo/electrum/security/advisories/GHSA-6jp4-8v48-cc5v
 class ForgedTxSpec {
   val regtestHash: ByteVector32 = Block.RegtestGenesisBlock.hash
@@ -47,9 +48,7 @@ class ForgedTxSpec {
   val header1: BlockHeader = mine(Block.RegtestGenesisBlock.header, fundingTx.hash)
   val chain: Blockchain = Blockchain.addHeaders(Blockchain.fromGenesisBlock(regtestHash, Block.RegtestGenesisBlock.header), 1, header1 :: Nil)
 
-  // What a server does with a tx which a user sends
   type OnBroadcast = Transaction => Transaction
-  val listAsIs: OnBroadcast = identity
 
   // Everything stays as it was in a tx of a user, including a signature, except that a recipient is replaced
   val replaceRecipient: OnBroadcast = tx => tx.copy(txOut = tx.txOut.map {
@@ -57,27 +56,36 @@ class ForgedTxSpec {
     case out => out
   })
 
+  // Lists given txs with their heights, a tx which a user sends is listed as `onBroadcast` makes it
+  case class Listing(txs: Vector[(Transaction, Int)] = Vector(fundingTx -> 1), onBroadcast: OnBroadcast = identity, height: Int = 0) {
+    def history(scriptHash: ByteVector32): Vector[(Transaction, Int)] = {
+      val outputs = for ((tx, _) <- txs; (out, idx) <- tx.txOut.zipWithIndex if computeScriptHash(out.publicKeyScript) == scriptHash) yield OutPoint(tx, idx)
+      txs.filter { case (tx, _) => outputs.exists(_.txid == tx.txid) || tx.txIn.exists(outputs contains _.outPoint) }
+    }
+
+    def status(scriptHash: ByteVector32): Option[String] = history(scriptHash).map { case (tx, height) => s"${tx.txid.toHex}:$height:" }.mkString match {
+      case items if items.nonEmpty => Some(Crypto.sha256(ByteVector view items.getBytes).toHex)
+      case _ => None
+    }
+
+    // Only one of txs which spend the same coins can be in mempool, so the last one replaces the others
+    def withSent(tx: Transaction): Listing = {
+      val tx1 = onBroadcast(tx)
+      val left = txs.filterNot { case (other, _) => other.txIn.map(_.outPoint).exists(tx1.txIn.map(_.outPoint).contains) }
+      copy(txs = left :+ (tx1 -> height))
+    }
+  }
+
   // Its answers are JSON of Electrum protocol which is read by an app itself, so all checks which an app does there are done here too
-  class Server(onBroadcast: OnBroadcast) extends Actor {
-    var listed: Vector[(Transaction, Int)] = Vector(fundingTx -> 1)
+  class Server(var listing: Listing) extends Actor {
     var subscriptions: Map[ByteVector32, ActorRef] = Map.empty
 
-    def history(scriptHash: ByteVector32): Vector[(Transaction, Int)] = {
-      val outputs = for ((tx, _) <- listed; (out, idx) <- tx.txOut.zipWithIndex if computeScriptHash(out.publicKeyScript) == scriptHash) yield OutPoint(tx, idx)
-      listed.filter { case (tx, _) => outputs.exists(_.txid == tx.txid) || tx.txIn.exists(outputs contains _.outPoint) }
-    }
-
-    def status(scriptHash: ByteVector32): JValue = history(scriptHash).map { case (tx, height) => s"${tx.txid.toHex}:$height:" }.mkString match {
-      case items if items.nonEmpty => JString(Crypto.sha256(ByteVector view items.getBytes).toHex)
-      case _ => JNull
-    }
-
     def result(request: JsonRPCRequest): JValue = (request.method, request.params.map(_.toString)) match {
-      case ("blockchain.scripthash.subscribe", Seq(scriptHash)) => status(ByteVector32 fromValidHex scriptHash)
-      case ("blockchain.transaction.get", Seq(txid)) => JString(listed.collectFirst { case (tx, _) if tx.txid.toHex == txid => tx }.get.toString)
+      case ("blockchain.scripthash.subscribe", Seq(scriptHash)) => listing.status(ByteVector32 fromValidHex scriptHash).map(JString.apply).getOrElse(JNull)
+      case ("blockchain.transaction.get", Seq(txid)) => JString(listing.txs.collectFirst { case (tx, _) if tx.txid.toHex == txid => tx }.get.toString)
       case ("blockchain.transaction.get_merkle", Seq(_, height)) => JObject("merkle" -> JArray(Nil), "block_height" -> JInt(height.toInt), "pos" -> JInt(0))
       case ("blockchain.scripthash.get_history", Seq(scriptHash)) =>
-        val items = for ((tx, height) <- history(ByteVector32 fromValidHex scriptHash)) yield JObject("tx_hash" -> JString(tx.txid.toHex), "height" -> JInt(height))
+        val items = for ((tx, height) <- listing.history(ByteVector32 fromValidHex scriptHash)) yield JObject("tx_hash" -> JString(tx.txid.toHex), "height" -> JInt(height))
         JArray(items.toList)
       case ("blockchain.transaction.broadcast", Seq(hex)) =>
         // A user is always told that a tx is sent
@@ -87,8 +95,6 @@ class ForgedTxSpec {
     def respond(request: Request): Response = parseJsonResponse(request, JsonRPCResponse(result(makeRequest(request, "0")), None, "0"))
 
     def receive: Receive = {
-      case _: AddStatusListener => ()
-
       case request: ScriptHashSubscription =>
         subscriptions += request.scriptHash -> request.actor
         sender ! respond(request)
@@ -97,16 +103,35 @@ class ForgedTxSpec {
         broadcasted put tx
         sender ! respond(request)
 
-        val before = subscriptions.keySet.map(scriptHash => scriptHash -> status(scriptHash)).toMap
-        // Only one of txs which spend the same coins can be in mempool, so the last one replaces the others
-        val tx1 = onBroadcast(tx)
-        listed = listed.filterNot { case (other, _) => other.txIn.map(_.outPoint).exists(tx1.txIn.map(_.outPoint).contains) } :+ (tx1 -> 0)
-        for ((scriptHash, subscriber) <- subscriptions if before(scriptHash) != status(scriptHash)) subscriber ! respond(ScriptHashSubscription(scriptHash, subscriber))
+        val before = listing
+        listing = listing withSent tx
+        for ((scriptHash, subscriber) <- subscriptions if before.status(scriptHash) != listing.status(scriptHash)) subscriber ! respond(ScriptHashSubscription(scriptHash, subscriber))
 
       case request: Request => sender ! respond(request)
     }
   }
 
+  // Goes to a next server once a wallet disconnects from a current one
+  class Pool(listings: List[Listing]) extends Actor {
+    var wallets: Set[ActorRef] = Set.empty
+
+    def connected(left: List[Listing]): Receive = {
+      val server = context watch context.actorOf(Props(new Server(left.head)))
+
+      {
+        case AddStatusListener(wallet) => wallets += wallet
+        case request: Request => server forward request
+        case Terminated(_) =>
+          context become connected(left.tail)
+          for (wallet <- wallets; message <- Seq(ElectrumDisconnected, chain)) wallet ! message
+          disconnected put left.head
+      }
+    }
+
+    def receive: Receive = connected(listings)
+  }
+
+  val disconnected = new LinkedBlockingQueue[Listing]
   val broadcasted = new LinkedBlockingQueue[Transaction]
   val received = new LinkedBlockingQueue[TransactionReceived]
 
@@ -131,29 +156,33 @@ class ForgedTxSpec {
 
   def nextReceived: TransactionReceived = received.poll(10, TimeUnit.SECONDS)
 
-  // A wallet as an app has it, connected to a given server, once it has seen coins of a user
-  def withWallet(onBroadcast: OnBroadcast)(test: ElectrumEclairWallet => Unit): Unit = {
+  val params: WalletParameters = WalletParameters(NoHeaders, NoWallets, txDb = null, dustLimit = Satoshi(546L))
+
+  // A wallet as an app has it, it is not connected yet
+  def withStoredWallet(stored: PersistentData, listings: Listing*)(test: ElectrumEclairWallet => Unit): Unit = {
     val system = ActorSystem("forged-tx-test")
 
     try {
       system.eventStream.subscribe(system.actorOf(Props(new Actor { def receive: Receive = { case event: TransactionReceived => received put event } })), classOf[TransactionReceived])
       val chainSync = system.actorOf(Props(new Actor { def receive: Receive = { case _ => () } }))
-      val server = system.actorOf(Props(new Server(onBroadcast)))
+      val pool = system.actorOf(Props(new Pool(listings.toList)))
 
-      val params = WalletParameters(NoHeaders, NoWallets, txDb = null, dustLimit = Satoshi(546L))
-      val walletRef = system.actorOf(Props(new ElectrumWallet(server, chainSync, params, ewt)))
+      val walletRef = system.actorOf(Props(new ElectrumWallet(pool, chainSync, params, ewt)))
       val info = CompleteChainWalletInfo(SigningWallet(EclairWallet.BIP84, isRemovable = false), ByteVector.empty, Satoshi(0L), label = "test", isCoinControlOn = false)
-      val wallet = ElectrumEclairWallet(walletRef, ewt, info)
-
-      walletRef ! params.emptyPersistentDataBytes
-      walletRef ! chain
-      assertEquals(fundingTx, nextReceived.tx)
-      assertEquals(Satoshi(200000L), await(wallet.getData).data.balance)
-      test(wallet)
+      walletRef ! persistentDataCodec.encode(stored).require.toByteVector
+      test(ElectrumEclairWallet(walletRef, ewt, info))
     } finally {
       system.shutdown()
       system.awaitTermination(10.seconds)
     }
+  }
+
+  // A new wallet which is connected to a first of given servers and has seen coins of a user
+  def withWallet(listings: Listing*)(test: ElectrumEclairWallet => Unit): Unit = withStoredWallet(params.emptyPersistentData, listings:_*) { wallet =>
+    wallet.walletRef ! chain
+    assertEquals(fundingTx, nextReceived.tx)
+    assertEquals(Satoshi(200000L), await(wallet.getData).data.balance)
+    test(wallet)
   }
 
   def send(wallet: ElectrumEclairWallet, amount: Satoshi): Transaction = {
@@ -175,6 +204,18 @@ class ForgedTxSpec {
     event.sent > event.received + event.feeOpt.get && signalsRBF && check.depth < 1 && !check.isDoubleSpent
   }
 
+  // A wallet does not have a forged tx, does not count its coins as spent, and does not sign anything instead of it
+  def assertRejected(wallet: ElectrumEclairWallet, forged: Transaction): Unit = {
+    val data = await(wallet.getData).data
+    assertEquals(Map(fundingTx.txid -> fundingTx), data.transactions)
+    assertEquals(Satoshi(200000L), data.balance)
+    assertTrue(received.isEmpty)
+
+    assertTrue(await(wallet doubleSpent forged).isDoubleSpent)
+    assertEquals(Left(FORGED_TX), await(wallet.makeRBFBump(forged, bumpedRate)).result)
+    assertEquals(Left(FORGED_TX), await(wallet.makeRBFReroute(forged, bumpedRate, walletScript)).result)
+  }
+
   // What happens once a user boosts a tx, returns a tx which a server gets
   def boost(wallet: ElectrumEclairWallet, tx: Transaction): Transaction = {
     val bumped = await(wallet.makeRBFBump(tx, bumpedRate)).result.right.get.tx
@@ -183,8 +224,22 @@ class ForgedTxSpec {
     bumped
   }
 
+  // Coins of a wallet of a given type and a tx which spends them as this wallet makes it
+  def spend(tag: String, amount: Satoshi): (ElectrumData, Transaction) = {
+    val ewt = ElectrumWalletType.makeSigningType(tag, generate(ByteVector.fill(32)(7)), regtestHash)
+    val (accountKey, changeKey) = (derivePublicKey(ewt.accountMaster, 0L), derivePublicKey(ewt.changeMaster, 0L))
+    val parent = fundingTx.copy(txOut = TxOut(Satoshi(200000L), ewt.writePublicKeyScriptHash(accountKey.publicKey)) :: Nil)
+    val history = Map(computeScriptHash(parent.txOut.head.publicKeyScript) -> List(TransactionHistoryItem(1, parent.txid)))
+    val data = ElectrumData(ewt, chain, Vector(accountKey), Vector(changeKey), Nil, Map.empty, Map(parent.txid -> parent), Map.empty, history, Map.empty)
+
+    val draft = Transaction(version = 2, txIn = Nil, txOut = TxOut(amount, recipient) :: Nil, lockTime = 0L)
+    data -> data.completeTransaction(draft, normalRate, Satoshi(546L), EclairWallet.OPT_IN_FULL_RBF, data.utxos).get.tx
+  }
+
+  def withInput(tx: Transaction)(change: TxIn => TxIn): Transaction = tx.copy(txIn = tx.txIn map change)
+
   @Test
-  def boostedTxPaysToRecipient: Unit = withWallet(listAsIs) { wallet =>
+  def boostedTxPaysToRecipient: Unit = withWallet(Listing()) { wallet =>
     val sent = send(wallet, Satoshi(150000L))
     val event = nextReceived
     assertEquals(sent, event.tx)
@@ -195,37 +250,102 @@ class ForgedTxSpec {
     assertEquals(Satoshi(150000L), paidTo(recipient, bumped))
   }
 
-  // Two tests below show a bug: a wallet takes a forged tx as its own one, and pays to an attacker once a user boosts it
-
+  // Part of a balance and all of it are boosted in different ways. A server may also say that its tx is confirmed already
   @Test
-  def boostedForgedTxPaysToAttacker: Unit = withWallet(replaceRecipient) { wallet =>
-    val sent = send(wallet, Satoshi(150000L))
-    val event = nextReceived
+  def forgedTxIsRejected: Unit = for (amount <- Seq(150000L, 200000L); height <- Seq(0, 1)) {
+    withWallet(Listing(onBroadcast = replaceRecipient, height = height), Listing()) { wallet =>
+      val sent = send(wallet, Satoshi(amount))
+      val caught = disconnected.poll(10, TimeUnit.SECONDS)
+      assertEquals(height, caught.height)
+      assertRejected(wallet, replaceRecipient(sent))
 
-    // A user sees a payment which looks the same as the one just sent
-    assertEquals(replaceRecipient(sent), event.tx)
-    assertEquals(Satoshi(150000L), event.sent - event.received - event.feeOpt.get)
-    assertFalse(isValid(event.tx))
-    assertTrue(canBeBoosted(wallet, event))
+      // Coins can be sent through a next server, and a real tx is boosted as before
+      val sentAgain = send(wallet, Satoshi(amount))
+      val event = nextReceived
+      assertEquals(sentAgain, event.tx)
+      assertTrue(canBeBoosted(wallet, event))
 
-    // An attacker could do nothing with a forged tx, but this one is valid
-    val bumped = boost(wallet, event.tx)
-    assertTrue(isValid(bumped))
-    assertEquals(Satoshi(150000L), paidTo(attacker, bumped))
-    assertEquals(Satoshi(0L), paidTo(recipient, bumped))
+      val bumped = boost(wallet, event.tx)
+      assertTrue(isValid(bumped))
+      assertEquals(Satoshi(0L), paidTo(attacker, bumped))
+      assertTrue(paidTo(recipient, bumped) >= Satoshi(math.min(amount, 195000L)))
+    }
+  }
+
+  // An older version stored a forged tx: it goes away at a start, and does not come back if a server lists it still
+  @Test
+  def storedForgedTxIsRemoved: Unit = {
+    val forged = replaceRecipient(spend(EclairWallet.BIP84, Satoshi(150000L))._2)
+    val listing = Listing(txs = Vector(fundingTx -> 1, forged -> 0))
+    val scriptHash = computeScriptHash(walletScript)
+
+    val stored = params.emptyPersistentData.copy(status = Map(scriptHash -> listing.status(scriptHash).get), transactions = Map(fundingTx.txid -> fundingTx, forged.txid -> forged),
+      history = Map(scriptHash -> listing.history(scriptHash).map { case (tx, height) => TransactionHistoryItem(height, tx.txid) }.toList),
+      proofs = Map(fundingTx.txid -> GetMerkleResponse(fundingTx.txid, Nil, 1, 0, None)))
+
+    withStoredWallet(stored, listing, Listing()) { wallet =>
+      assertRejected(wallet, forged)
+      wallet.walletRef ! chain
+      assertEquals(listing, disconnected.poll(10, TimeUnit.SECONDS))
+      assertRejected(wallet, forged)
+    }
+  }
+
+  // A server gives a forged tx before its parent, so it can not be checked right away
+  @Test
+  def forgedTxIsRejectedOnceItsParentIsKnown: Unit = withStoredWallet(params.emptyPersistentData, Listing(txs = Vector.empty)) { wallet =>
+    val forged = replaceRecipient(spend(EclairWallet.BIP84, Satoshi(150000L))._2)
+    wallet.walletRef ! chain
+    wallet.walletRef ! GetTransactionResponse(forged, None)
+    assertEquals(List(forged), await(wallet.getData).data.pendingTransactions)
+
+    wallet.walletRef ! GetTransactionResponse(fundingTx, None)
+    assertEquals(fundingTx, nextReceived.tx)
+    val data = await(wallet.getData).data
+    assertEquals(Map(fundingTx.txid -> fundingTx), data.transactions)
+    assertEquals(Nil, data.pendingTransactions)
+    assertTrue(received.isEmpty)
   }
 
   @Test
-  def boostedForgedTxGivesWholeBalanceToAttacker: Unit = withWallet(replaceRecipient) { wallet =>
-    val sent = send(wallet, Satoshi(200000L))
-    val event = nextReceived
-    assertEquals(replaceRecipient(sent), event.tx)
-    assertFalse(isValid(event.tx))
-    assertTrue(canBeBoosted(wallet, event))
+  def onlyValidSignatureMakesTxOurs: Unit = for (tag <- Seq(EclairWallet.BIP32, EclairWallet.BIP44, EclairWallet.BIP49, EclairWallet.BIP84)) {
+    val (data, sent) = spend(tag, Satoshi(150000L))
+    assertFalse(tag, data.isForged(sent))
 
-    val bumped = boost(wallet, event.tx)
-    assertTrue(isValid(bumped))
-    assertEquals(1, bumped.txOut.size)
-    assertTrue(paidTo(attacker, bumped) > Satoshi(195000L))
+    assertTrue(tag, data isForged replaceRecipient(sent))
+    assertTrue(tag, data isForged sent.copy(txOut = sent.txOut.reverse))
+    // A server leaves our key out, so an input does not look like ours
+    assertTrue(tag, data isForged withInput(sent)(_.copy(signatureScript = ByteVector.empty, witness = ScriptWitness.empty)))
+    // There is no such output in a parent tx
+    assertTrue(tag, data isForged withInput(sent)(txIn => txIn.copy(outPoint = txIn.outPoint.copy(index = 1L))))
+    assertTrue(tag, data isForged withInput(sent)(txIn => txIn.copy(outPoint = txIn.outPoint.copy(index = 0xffffffffL))))
+  }
+
+  @Test
+  def txWhichDoesNotSpendOurCoinsIsNotChecked: Unit = {
+    val (data, sent) = spend(EclairWallet.BIP84, Satoshi(150000L))
+    val recipientOutput = OutPoint(sent, sent.txOut.indexWhere(_.publicKeyScript == recipient))
+    val incoming = Transaction(version = 2, txIn = TxIn(recipientOutput, ByteVector.empty, 0L) :: Nil, txOut = TxOut(Satoshi(100000L), walletScript) :: Nil, lockTime = 0L)
+    assertFalse(data isForged incoming)
+    assertFalse(data.copy(transactions = data.transactions.updated(sent.txid, sent)) isForged incoming)
+  }
+
+  // This was allowed before BIP66: such a tx may be in a chain, a wallet would never sync if it took it as a forged one
+  @Test
+  def oldTxWithLooseSignatureEncodingIsNotForged: Unit = {
+    val (data, sent) = spend(EclairWallet.BIP44, Satoshi(150000L))
+    val parentOut = data.transactions.values.head.txOut.head
+
+    val loose = withInput(sent) { txIn =>
+      val OP_PUSHDATA(sig, _) :: OP_PUSHDATA(key, _) :: Nil = Script.parse(txIn.signatureScript)
+      // Format is 0x30 [total-length] 0x02 [R-length] [R] and so on, a zero byte is put before R where it is not needed
+      val sig1 = ByteVector(0x30, sig(1) + 1, 0x02, sig(3) + 1, 0x00) ++ sig.drop(4)
+      txIn.copy(signatureScript = Script.write(OP_PUSHDATA(sig1) :: OP_PUSHDATA(key) :: Nil))
+    }
+
+    assertTrue(ElectrumWatcher.spendsOutput(sent, 0, parentOut.publicKeyScript, parentOut.amount))
+    assertFalse(ElectrumWatcher.spendsOutput(loose, 0, parentOut.publicKeyScript, parentOut.amount))
+    assertFalse(data isForged loose)
+    assertTrue(data isForged replaceRecipient(loose))
   }
 }

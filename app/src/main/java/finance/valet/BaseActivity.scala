@@ -827,6 +827,51 @@ trait BaseActivity extends AppCompatActivity { me =>
                                candidateVSize: Int,
                                totalFeeSat: Long)
 
+  def renderDestinations(caption: TextView, rows: LinearLayout, destinations: Seq[BaseActivity.AddressPresentation.ConfirmDestination], showAmounts: Boolean): Unit = {
+    rows.removeAllViews()
+
+    val density = me.getResources.getDisplayMetrics.density
+    val blockPadding = (density * 10).toInt
+    val blockSpacing = me.getResources.getDimensionPixelSize(R.dimen.confirm_destination_spacing)
+
+    if (destinations.nonEmpty) {
+      caption.setText(if (destinations.size > 1) dialog_send_btc_confirm_destinations else dialog_send_btc_confirm_destination)
+
+      destinations.foreach { destination =>
+        val row = new LinearLayout(me)
+        row.setOrientation(LinearLayout.VERTICAL)
+        row.setPadding(blockPadding, blockPadding, blockPadding, blockPadding)
+
+        val layoutParams = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        layoutParams.bottomMargin = blockSpacing
+        row.setLayoutParams(layoutParams)
+        row.setBackgroundResource(R.drawable.confirm_destination_block_bg)
+
+        val addressView = new TextView(me)
+        addressView.setTextAppearance(me, R.style.AddressDisplayText)
+        addressView.setSingleLine(false)
+        addressView.setHorizontallyScrolling(false)
+        addressView.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        // Stretch the gaps between address groups so wrapped lines span the full block width
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) addressView.setJustificationMode(android.text.Layout.JUSTIFICATION_MODE_INTER_WORD)
+        addressView.setText(destination.grouped)
+        addressView.setContentDescription(destination.accessibility)
+        row.addView(addressView)
+
+        if (showAmounts) destination.amount.foreach { amount =>
+          val amountView = new TextView(me)
+          amountView.setText(WalletApp.denom.parsedWithSign(amount, cardIn, cardZero).html)
+          row.addView(amountView)
+        }
+
+        rows.addView(row)
+      }
+    }
+
+    setVis(isVisible = destinations.nonEmpty, caption)
+    setVis(isVisible = destinations.nonEmpty, rows)
+  }
+
   class ChainConfirmView(val host: View) extends HasHostView {
     val chainButtonsView: ChainButtonsView = new ChainButtonsView(host)
     val confirmFiat = new TwoSidedItem(host.findViewById(R.id.confirmFiat), getString(dialog_send_btc_confirm_fiat), new String)
@@ -852,51 +897,8 @@ trait BaseActivity extends AppCompatActivity { me =>
       }
     }
 
-    def renderDestinations(destinations: Seq[BaseActivity.AddressPresentation.ConfirmDestination]): Unit = {
-      confirmDestinationRows.removeAllViews()
-      val showPerDestinationAmounts = BaseActivity.AddressPresentation.shouldShowPerDestinationAmounts(destinations)
-
-      val density = host.getContext.getResources.getDisplayMetrics.density
-      val blockPadding = (density * 10).toInt
-      val blockSpacing = host.getContext.getResources.getDimensionPixelSize(R.dimen.confirm_destination_spacing)
-
-      if (destinations.nonEmpty) {
-        confirmDestinationCaption.setText(if (destinations.size > 1) dialog_send_btc_confirm_destinations else dialog_send_btc_confirm_destination)
-
-        destinations.foreach { destination =>
-          val row = new LinearLayout(host.getContext)
-          row.setOrientation(LinearLayout.VERTICAL)
-          row.setPadding(blockPadding, blockPadding, blockPadding, blockPadding)
-
-          val layoutParams = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-          layoutParams.bottomMargin = blockSpacing
-          row.setLayoutParams(layoutParams)
-          row.setBackgroundResource(R.drawable.confirm_destination_block_bg)
-
-          val addressView = new TextView(host.getContext)
-          addressView.setTextAppearance(host.getContext, R.style.AddressDisplayText)
-          addressView.setSingleLine(false)
-          addressView.setHorizontallyScrolling(false)
-          addressView.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-          // Stretch the gaps between address groups so wrapped lines span the full block width
-          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) addressView.setJustificationMode(android.text.Layout.JUSTIFICATION_MODE_INTER_WORD)
-          addressView.setText(destination.grouped)
-          addressView.setContentDescription(destination.accessibility)
-          row.addView(addressView)
-
-          if (showPerDestinationAmounts) destination.amount.foreach { amount =>
-            val amountView = new TextView(host.getContext)
-            amountView.setText(WalletApp.denom.parsedWithSign(amount, cardIn, cardZero).html)
-            row.addView(amountView)
-          }
-
-          confirmDestinationRows.addView(row)
-        }
-      }
-
-      setVis(isVisible = destinations.nonEmpty, confirmDestinationCaption)
-      setVis(isVisible = destinations.nonEmpty, confirmDestinationRows)
-    }
+    def renderDestinations(destinations: Seq[BaseActivity.AddressPresentation.ConfirmDestination]): Unit =
+      me.renderDestinations(confirmDestinationCaption, confirmDestinationRows, destinations, BaseActivity.AddressPresentation.shouldShowPerDestinationAmounts(destinations))
   }
 
   class ChainEditView(val host: LinearLayout, manager: RateManager, fromWallet: ElectrumEclairWallet) extends HasHostView {

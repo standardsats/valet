@@ -470,6 +470,7 @@
     <string name="tx_rbf_err_rbf_disabled">Não é possível acelerar esta transação porque o sinalizador RBF está desativado</string>
     <string name="tx_rbf_err_foreign_inputs">Não é possível acelerar esta transação porque ela contém entradas que não pertencem a esta carteira</string>
     <string name="tx_rbf_err_parents_missing">Não é possível acelerar esta transação porque as transações anteriores das quais ela depende estão ausentes nesta carteira</string>
+    <string name="tx_rbf_err_forged">Não é possível acelerar esta transação porque sua assinatura não é válida: ela não foi enviada por esta carteira</string>
     <string name="chan_reserve">Reserva</string>
     <string name="chan_server_rate">Taxa de câmbio do servidor</string>
     <string name="fiat_wallet">Fiat</string>

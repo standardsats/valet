@@ -267,6 +267,7 @@
     <string name="tx_rbf_err_rbf_disabled">Неможливо прискорити цю транзакцію, оскільки її прапорець RBF вимкнено</string>
     <string name="tx_rbf_err_foreign_inputs">Не можна підсилити цю транзакцію, оскільки вона містить входи, які не належать цьому гаманцю</string>
     <string name="tx_rbf_err_parents_missing">Не можна підсилити цю транзакцію, оскільки її батьки відсутні в цьому гаманці</string>
+    <string name="tx_rbf_err_forged">Не можна підсилити цю транзакцію, оскільки її підпис недійсний: вона не була надіслана цим гаманцем</string>
     <string name="fiat_wallet">Фіат</string>
     <string name="fiat_wallet_usd">USD</string>
     <string name="fiat_wallet_eur">EUR</string>

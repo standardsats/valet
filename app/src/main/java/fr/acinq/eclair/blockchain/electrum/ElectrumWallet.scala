@@ -60,7 +60,7 @@ class ElectrumWallet(client: ActorRef, chainSync: ActorRef, params: WalletParame
 
       stay using ElectrumData(ewt, Blockchain(ewt.chainHash, checkpoints = Vector.empty, headersMap = Map.empty, bestchain = Vector.empty), firstAccountKeys.toVector, firstChangeKeys.toVector,
         persisted.excludedOutPoints, persisted.status, persisted.transactions, persisted.overriddenPendingTxids, persisted.history, persisted.proofs, pendingHistoryRequests = Set.empty,
-        pendingHeadersRequests = Set.empty, pendingTransactionRequests = Set.empty, pendingTransactions = persisted.pendingTransactions)
+        pendingHeadersRequests = Set.empty, pendingTransactionRequests = Set.empty, pendingTransactions = persisted.pendingTransactions).withoutForgedTxs
 
     case Event(blockchain1: Blockchain, data) =>
       for (scriptHash <- data.accountKeyMap.keys) client ! ElectrumClient.ScriptHashSubscription(scriptHash, self)
@@ -167,6 +167,14 @@ class ElectrumWallet(client: ActorRef, chainSync: ActorRef, params: WalletParame
       val txidsChanged = data.history.getOrElse(scriptHash, Nil).map(_.txHash).toSet != items1.map(_.txHash).toSet
       stay using persistAndNotify(if (txidsChanged) data1.withOverridingTxids else data1)
 
+    // It is not us who have made this tx: if it was shown to a user as a sent one then its fee bump would be signed by us and would pay to whoever is in it
+    case Event(GetTransactionResponse(tx, _), data) if data.isForged(tx) =>
+      // Better disconnect from a server which gives it, a next one is asked for this tx again if it lists it too
+      // A tx which waited for its parents comes from this wallet itself, its client can not be told apart then
+      if (sender != self) sender ! PoisonPill
+      val pendingTransactions1 = data.pendingTransactions.filterNot(_.txid == tx.txid)
+      stay using persistAndNotify(data.copy(pendingTransactionRequests = data.pendingTransactionRequests - tx.txid, pendingTransactions = pendingTransactions1))
+
     case Event(GetTransactionResponse(tx, contextOpt), data) =>
       val clearedExcludedOutPoints: List[OutPoint] = data.excludedOutPoints diff tx.txIn.map(_.outPoint)
       // Even though we have excluded some utxos in this wallet user may still spend them from other wallet, so clear excluded outpoints here
@@ -230,7 +238,8 @@ class ElectrumWallet(client: ActorRef, chainSync: ActorRef, params: WalletParame
       val stamp = data.timestamp(tx.txid, params.headerDb)
       // A replacing tx may not touch this wallet at all (a payer sends coins back to self), then only a missing history item tells
       val isDropped = stateName == RUNNING && data.isUnlisted(tx.txid)
-      val isDoubleSpent = doubleSpendTrials.contains(true) || isDropped
+      // An older version could have shown a forged tx to a user, it stays in a list of txs but is never going to be confirmed
+      val isDoubleSpent = doubleSpendTrials.contains(true) || isDropped || depth < 1 && data.isForged(tx)
       stay replying IsDoubleSpentResponse(tx, depth, stamp, isDoubleSpent)
 
     case Event(GetCurrentReceiveAddresses, data) =>
@@ -301,6 +310,7 @@ object ElectrumWallet {
   final val PARENTS_MISSING = 1
   final val FOREIGN_INPUTS = 2
   final val RBF_DISABLED = 3
+  final val FORGED_TX = 4
 
   sealed trait State
   case object DISCONNECTED extends State
@@ -436,6 +446,21 @@ case class ElectrumData(ewt: ElectrumWalletType, blockchain: Blockchain,
 
   def isMine(txIn: TxIn): Boolean = ewt.extractPubKeySpentFrom(txIn).map(ewt.writePublicKeyScriptHash).exists(publicScriptMap.contains)
 
+  // A server can make up any tx which spends our coins, only a valid signature tells that an owner of our keys has made it
+  // An input is checked if it spends our output or claims to do so, this is only possible once a parent tx is known
+  def isForged(tx: Transaction): Boolean = tx.txIn.zipWithIndex.exists { case (txIn, inputIndex) =>
+    transactions.get(txIn.outPoint.txid).map(_.txOut lift txIn.outPoint.index.toInt).exists {
+      case Some(out) if isMine(out) || isMine(txIn) => !ElectrumWatcher.spendsOutput(tx, inputIndex, out.publicKeyScript, out.amount, ElectrumWatcher.LOOSE_SCRIPT_FLAGS)
+      case outOpt => outOpt.isEmpty
+    }
+  }
+
+  // An older version stored txs without a check of signatures. A history item stays, so a tx is asked for again if a server still lists it
+  def withoutForgedTxs: ElectrumData = {
+    val forgedTxids = transactions.values.filter(tx => !proofs.contains(tx.txid) && isForged(tx)).map(_.txid)
+    if (forgedTxids.isEmpty) me else copy(transactions = transactions -- forgedTxids).withOverridingTxids
+  }
+
   def timestamp(txid: ByteVector32, headerDb: HeaderDb): Long = {
     val blockHeight = proofs.get(txid).map(_.blockHeight).getOrElse(default = 0)
     val stampOpt = blockchain.getHeader(blockHeight) orElse headerDb.getHeader(blockHeight)
@@ -481,7 +506,8 @@ case class ElectrumData(ewt: ElectrumWalletType, blockchain: Blockchain,
     else TransactionDelta(spentUtxos, Some(mineSent - totalReceived), mineReceived, mineSent).asSome
   }
 
-  def rbfBump(bump: RBFBump, dustLimit: Satoshi): RBFResponse = {
+  // Outputs of a replaced tx get signed again, so it must be a tx which we have signed ourselves
+  def rbfBump(bump: RBFBump, dustLimit: Satoshi): RBFResponse = if (isForged(bump.tx)) RBFResponse(FORGED_TX.asLeft) else {
     val tx1 = bump.tx.copy(txOut = bump.tx.txOut.filterNot(isMine), txIn = Nil)
 
     computeTransactionDelta(bump.tx) map {
@@ -499,7 +525,7 @@ case class ElectrumData(ewt: ElectrumWalletType, blockchain: Blockchain,
     } getOrElse RBFResponse(PARENTS_MISSING.asLeft)
   }
 
-  def rbfReroute(reroute: RBFReroute, dustLimit: Satoshi): RBFResponse = computeTransactionDelta(reroute.tx) map { delta =>
+  def rbfReroute(reroute: RBFReroute, dustLimit: Satoshi): RBFResponse = if (isForged(reroute.tx)) RBFResponse(FORGED_TX.asLeft) else computeTransactionDelta(reroute.tx) map { delta =>
     rbfReroute(reroute.publicKeyScript, delta.spentUtxos, reroute.feeRatePerKw, dustLimit, reroute.sequenceFlag)
   } getOrElse RBFResponse(PARENTS_MISSING.asLeft)
 

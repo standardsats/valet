@@ -467,6 +467,7 @@
     <string name="tx_rbf_err_rbf_disabled">No se puede impulsar esta transaccion porque RBF esta desactivado</string>
     <string name="tx_rbf_err_foreign_inputs">No se puede impulsar esta transaccion porque contiene entradas que no pertenecen a esta billetera</string>
     <string name="tx_rbf_err_parents_missing">No se puede impulsar esta transaccion porque sus padres éstan ausentes en esta billetera</string>
+    <string name="tx_rbf_err_forged">No se puede impulsar esta transacción porque su firma no es válida: no fue enviada por esta billetera</string>
     <string name="chan_reserve">Reserva</string>
     <string name="chan_server_rate">Tipo de cambio del servidor</string>
     <string name="fiat_wallet">Fiat</string>

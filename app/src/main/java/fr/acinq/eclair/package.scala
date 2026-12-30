@@ -100,6 +100,29 @@ package object eclair { me =>
     }
   }
 
+  /**
+   * @param publicKeyScript public key script of a tx output
+   * @param chainHash       hash of the chain we're on
+   * @return an address which pays to this script, or None if there is no such address
+   */
+  def publicKeyScriptToAddress(publicKeyScript: ByteVector, chainHash: ByteVector32): Option[String] = {
+    val (pubKeyPrefix, scriptPrefix, hrp) = chainHash match {
+      case Block.LivenetGenesisBlock.hash => (Base58.Prefix.PubkeyAddress, Base58.Prefix.ScriptAddress, "bc")
+      case Block.RegtestGenesisBlock.hash => (Base58.Prefix.PubkeyAddressTestnet, Base58.Prefix.ScriptAddressTestnet, "bcrt")
+      case _ => (Base58.Prefix.PubkeyAddressTestnet, Base58.Prefix.ScriptAddressTestnet, "tb")
+    }
+
+    val address = Try(Script parse publicKeyScript).toOption collect {
+      case OP_DUP :: OP_HASH160 :: OP_PUSHDATA(hash, _) :: OP_EQUALVERIFY :: OP_CHECKSIG :: Nil => Base58Check.encode(pubKeyPrefix, hash)
+      case OP_HASH160 :: OP_PUSHDATA(hash, _) :: OP_EQUAL :: Nil => Base58Check.encode(scriptPrefix, hash)
+      case OP_0 :: OP_PUSHDATA(hash, _) :: Nil => Bech32.encodeWitnessAddress(hrp, 0, hash)
+      case OP_1 :: OP_PUSHDATA(key, _) :: Nil => Bech32.encodeWitnessAddress(hrp, 1, key)
+    }
+
+    // A user relies on this address, so it must lead back to exactly the same script
+    address.filter(value => Try(Script write addressToPublicKeyScript(value, chainHash)).toOption contains publicKeyScript)
+  }
+
   implicit class MilliSatoshiLong(private val n: Long) extends AnyVal {
     def msat = MilliSatoshi(n)
   }

@@ -115,6 +115,13 @@ object HubActivity {
   def incoming(amount: MilliSatoshi): String = WalletApp.denom.directedWithSign(incoming = amount, outgoing = 0L.msat, cardOut, cardIn, cardZero, isIncoming = true)
   def hasItems: Boolean = txInfos.nonEmpty || paymentInfos.nonEmpty || lnUrlPayLinks.nonEmpty || relayedPreimageInfos.nonEmpty
 
+  // Who gets paid by a boosted tx, taken from outputs of this very tx: a user confirms what gets signed and not what a tx is said to be
+  def boostDestinations(response: GenerateTxResponse): Seq[BaseActivity.AddressPresentation.ConfirmDestination] =
+    BaseActivity.AddressPresentation.confirmDestinations(for (txOut <- response.tx.txOut if !response.data.isMine(txOut)) yield {
+      val address = publicKeyScriptToAddress(txOut.publicKeyScript, response.data.ewt.chainHash)
+      address.getOrElse(txOut.publicKeyScript.toHex) -> txOut.amount.toMilliSatoshi.asSome
+    })
+
   def shouldHideTxInfo(info: TxInfo): Boolean = shouldHideTxDescription(info.description, WalletApp.hideZeroOutputs)
 
   // RBF boost/cancel replacements are stored with no addresses (they are built from an existing tx,
@@ -174,6 +181,7 @@ object HubActivity {
     case ElectrumWallet.PARENTS_MISSING => "parents-missing"
     case ElectrumWallet.FOREIGN_INPUTS => "foreign-inputs"
     case ElectrumWallet.RBF_DISABLED => "rbf-disabled"
+    case ElectrumWallet.FORGED_TX => "forged-tx"
     case other => s"unknown-$other"
   }
 
@@ -644,6 +652,8 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
       val currentFee = WalletApp.denom.parsedWithSign(info.feeSat.toMilliSatoshi, cardOut, cardIn)
       val body = getLayoutInflater.inflate(R.layout.frag_input_rbf, null).asInstanceOf[ScrollView]
       val rbfCurrent = new TwoSidedItem(body.findViewById(R.id.rbfCurrent), getString(tx_rbf_current), new String)
+      val rbfDestinationCaption = body.findViewById(R.id.rbfDestinationCaption).asInstanceOf[TextView]
+      val rbfDestinationRows = body.findViewById(R.id.rbfDestinationRows).asInstanceOf[LinearLayout]
       val rbfIssue = body.findViewById(R.id.rbfIssue).asInstanceOf[TextView]
 
       val blockTarget = LNParams.feeRates.info.onChainFeeConf.feeTargets.fundingBlockTarget
@@ -656,7 +666,10 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
             case Left(ElectrumWallet.PARENTS_MISSING) => showRbfErrorDesc(tx_rbf_err_parents_missing)
             case Left(ElectrumWallet.FOREIGN_INPUTS) => showRbfErrorDesc(tx_rbf_err_foreign_inputs)
             case Left(ElectrumWallet.RBF_DISABLED) => showRbfErrorDesc(tx_rbf_err_rbf_disabled)
-            case Right(res) => update(res.fee.toMilliSatoshi.asSome, showIssue = false)
+            case Left(ElectrumWallet.FORGED_TX) => showRbfErrorDesc(tx_rbf_err_forged)
+            case Right(res) =>
+              UITask(renderDestinations(rbfDestinationCaption, rbfDestinationRows, boostDestinations(res), showAmounts = true)).run
+              update(res.fee.toMilliSatoshi.asSome, showIssue = false)
             case _ => error(new RuntimeException)
           }
 
@@ -759,6 +772,7 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
             case Left(ElectrumWallet.PARENTS_MISSING) => showRbfErrorDesc(tx_rbf_err_parents_missing)
             case Left(ElectrumWallet.FOREIGN_INPUTS) => showRbfErrorDesc(tx_rbf_err_foreign_inputs)
             case Left(ElectrumWallet.RBF_DISABLED) => showRbfErrorDesc(tx_rbf_err_rbf_disabled)
+            case Left(ElectrumWallet.FORGED_TX) => showRbfErrorDesc(tx_rbf_err_forged)
             case Right(res) => update(res.fee.toMilliSatoshi.asSome, showIssue = false)
             case _ => error(new RuntimeException)
           }
