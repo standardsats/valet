@@ -2479,23 +2479,31 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
   def confirmSeedBackup(words: List[String]): Unit = {
     val positions = Random.shuffle(words.indices.toList).take(3).sorted
 
-    val content = new TitleView(me getString seed_confirm_title)
+    val body = getLayoutInflater.inflate(R.layout.frag_seed_confirm, null)
+    val wordsContainer = body.findViewById(R.id.seedConfirmWords).asInstanceOf[LinearLayout]
+    val buttonsView = new ChainButtonsView(body)
+
     val fields = positions.map { idx =>
       val (container, extraInputLayout, extraInput) = singleInputPopup
+      // Same margin on both sides, so a field is as wide as a title and buttons
+      container.setPaddingRelative(container.getPaddingStart, container.getPaddingTop, container.getPaddingStart, container.getPaddingBottom)
       extraInputLayout.setHint(getString(seed_confirm_word_hint).format(idx + 1))
       makeSensitive(extraInput)
-      content.view.addView(container)
+      wordsContainer.addView(container)
       (idx, extraInputLayout, extraInput)
     }
 
-    val builder = new AlertDialog.Builder(me).setView(content.asDefView)
-    mkCheckForm(alert => {
+    val builder = titleBodyAsViewBuilder(getString(seed_confirm_title).asDefView, body)
+    // Buttons are a part of a body here, same as when a transaction is confirmed
+    val alert = mkCheckForm(none, none, builder, okRes = -1, noRes = -1, hasSecrets = true)
+
+    def checkWords: Unit = {
       val (correct, wrong) = fields.partition { case (idx, _, input) =>
         input.getText.toString.trim.equalsIgnoreCase(words(idx))
       }
 
-      // Clear the ones which have been fixed since the last attempt
-      for ((_, extraInputLayout, _) <- correct) extraInputLayout.setError(null)
+      // Clear the ones which have been fixed since the last attempt, along with a space which an error takes
+      for ((_, extraInputLayout, _) <- correct) extraInputLayout.setErrorEnabled(false)
       for ((_, extraInputLayout, _) <- wrong) extraInputLayout.setError(me getString seed_confirm_wrong)
 
       if (wrong.isEmpty) {
@@ -2504,7 +2512,11 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
         alert.dismiss
         snack(walletCards.recoveryPhrase, me getString seed_confirm_success, dialog_ok, _.dismiss)
       }
-    }, none, builder, dialog_ok, dialog_cancel, hasSecrets = true)
+    }
+
+    setVis(isVisible = false, buttonsView.chainEditButton)
+    buttonsView.chainNextButton setOnClickListener onButtonTap(checkWords)
+    buttonsView.chainCancelButton setOnClickListener onButtonTap(alert.dismiss)
   }
 
   // Payment actions
