@@ -34,6 +34,8 @@ object SeedQr {
         // Text of a binary QR is garbled by charset guessing, but it is never longer than the bytes it was made from.
         // If it is then QR has other segments, too, and is not a SeedQR.
         case Seq(entropy) if text.length > entropy.length => Left(Invalid)
+        // There is no checksum, so any 16-character text would become a phrase. Random entropy looks like a text once in 7 million cases.
+        case Seq(entropy) if entropy.forall(isPrintable) => Left(Invalid)
         case Seq(entropy) if entropy.length == compact12Words => Right(MnemonicCode.toMnemonics(ByteVector.view(entropy), wordList))
         case Seq(entropy) if entropy.length == compact24Words => Left(UnsupportedLength)
         case _ => Left(Invalid)
@@ -43,6 +45,8 @@ object SeedQr {
       Option(result.getRawBytes).foreach(bytes => Arrays.fill(bytes, 0.toByte))
     }
   }
+
+  private def isPrintable(byte: Byte): Boolean = byte >= ' ' && byte <= '~'
 
   private def fromWordNumbers(digits: String, wordList: Seq[String]): Either[Failure, List[String]] = {
     val numbers = digits.grouped(4).map(_.toInt).toList

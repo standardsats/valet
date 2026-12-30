@@ -213,7 +213,8 @@ class SeedQrBottomSheet(host: BaseActivity, wordList: Seq[String], onPhrase: Lis
       case Right(words) =>
         // No more results are delivered after this, so a phrase is provided at most once
         barcodeReader.stopDecoding
-        dismiss
+        // A frame which was being decoded when user has left the app gets here after its state is saved, a plain dismiss would throw then
+        dismissAllowingStateLoss
         onPhrase(words)
     }
   }

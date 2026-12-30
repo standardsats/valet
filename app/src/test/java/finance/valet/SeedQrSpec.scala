@@ -102,6 +102,12 @@ class SeedQrSpec {
   }
 
   @Test
+  def rejects16CharacterText(): Unit = {
+    assertInvalid("https://foo.bar/")
+    assertInvalid("a1b2-c3d4-e5f6-g")
+  }
+
+  @Test
   def rejects16BytesMixedWithOtherSegments(): Unit = {
     val result = new Result("https://foo.bar/12345678", null, null, BarcodeFormat.QR_CODE)
     result.putMetadata(ResultMetadataType.BYTE_SEGMENTS, Collections.singletonList("https://foo.bar/".getBytes(StandardCharsets.US_ASCII)))
