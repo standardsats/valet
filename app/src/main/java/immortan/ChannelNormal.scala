@@ -661,7 +661,7 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
         val closing2 = closing1.modify(_.commitments.postCloseOutgoingResolvedIds).using(_ ++ settledOutgoingHtlcIds)
 
         val isClosed: Boolean =
-          closing1.mutualClosePublished.contains(event.txConfirmedAt.tx) || lcp1Opt.exists(Closing.isLocalCommitDone) || isRemoteCommitDone(closing2, LNParams.blockCount.get) ||
+          closing1.mutualClosePublished.contains(event.txConfirmedAt.tx) || lcp1Opt.exists(Closing.isLocalCommitDone(closing2.commitments, _, LNParams.blockCount.get)) || isRemoteCommitDone(closing2, LNParams.blockCount.get) ||
             revCp1Opt.exists(Closing.isRevokedCommitDone) || fcp1Opt.exists(Closing.isRemoteCommitDone)
 
         StoreBecomeSend(closing2, CLOSING)
@@ -705,8 +705,9 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
           LNParams.chainWallets.pool.tell(ElectrumClient.ScriptHashListUnspent(scriptHash), receiver)
         }
 
-        // An output whose payment is resolved is given up by time alone: no tx tells about that, so it is checked here if a channel is done
-        if (abandoned.nonEmpty && isRemoteCommitDone(closing1, tip)) removeFromDb(closing1)
+        // An output whose payment is resolved is given up by time alone, and so is an output of an incoming HTLC whose preimage has not come: no tx tells about that, so it is checked here if a channel is done
+        val isLocalCommitDone = closing1.localCommitPublished.exists(Closing.isLocalCommitDone(closing1.commitments, _, tip))
+        if (!isRemovedFromDb && (isLocalCommitDone || isRemoteCommitDone(closing1, tip))) removeFromDb(closing1)
 
 
       case (closing: DATA_CLOSING, ElectrumClient.ScriptHashListUnspentResponse(_, unspents), CLOSING) =>
@@ -747,7 +748,7 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
         StoreBecomeSend(closing1, CLOSING, ourFulfillMsg)
         for (rcp <- rcp1NextOpt) doPublish(rcp, commits1)
         for (rcp <- rcp1Opt) doPublish(rcp, commits1)
-        lcp1Opt.foreach(doPublish)
+        for (lcp <- lcp1Opt) doPublish(lcp, commits1)
 
       // RESTORING FROM STORED DATA
 
@@ -756,7 +757,7 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
         // A watcher of an app which is started knows nothing of that output, so it is watched once again until one of commit txs is confirmed
         if (Closing.isClosingTypeAlreadyKnown(data1).isEmpty) watchConfirmedSpent(data1.commitments, watchConfirmed = false, watchSpent = true)
         data1.mutualClosePublished.foreach(doPublish)
-        data1.localCommitPublished.foreach(doPublish)
+        for (lcp <- data1.localCommitPublished) doPublish(lcp, data1.commitments)
         for (rcp <- data1.remoteCommitPublished) doPublish(rcp, data1.commitments)
         data1.revokedCommitPublished.foreach(doPublish)
         for (rcp <- data1.nextRemoteCommitPublished) doPublish(rcp, data1.commitments)
@@ -863,7 +864,7 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
         case _ => DATA_CLOSING(data1.commitments, System.currentTimeMillis, localCommitPublished = lcp.asSome)
       }
 
-      doPublish(lcp)
+      doPublish(lcp, data1.commitments)
   }
 
   private def handleRemoteSpentCurrent(commitTx: Transaction, data1: HasNormalCommitments): Unit = {
@@ -941,10 +942,12 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
       LNParams.chainWallets.watcher ! WatchSpent(receiver, parentTx, outPointIndex, BITCOIN_OUTPUT_SPENT)
     }
 
-  private def doPublish(lcp: LocalCommitPublished): Unit = {
+  private def doPublish(lcp: LocalCommitPublished, commits: NormalCommits): Unit = {
     publishIfNeeded(List(lcp.commitTx) ++ lcp.claimMainDelayedOutputTx ++ lcp.htlcSuccessTxs ++ lcp.htlcTimeoutTxs ++ lcp.claimHtlcDelayedTxs, lcp)
     watchConfirmedIfNeeded(List(lcp.commitTx) ++ lcp.claimMainDelayedOutputTx ++ lcp.claimHtlcDelayedTxs, lcp)
     watchSpentIfNeeded(lcp.commitTx, lcp.htlcSuccessTxs ++ lcp.htlcTimeoutTxs, lcp)
+    // An output of an incoming HTLC whose preimage is not known has no tx of ours yet, a channel waits until someone takes it
+    for ((_, outPoint) <- Closing.incomingHtlcOutputs(commits.localCommit) if outPoint.txid == lcp.commitTx.txid && !lcp.irrevocablySpent.contains(outPoint)) LNParams.chainWallets.watcher ! WatchSpent(receiver, lcp.commitTx, outPoint.index.toInt, BITCOIN_OUTPUT_SPENT)
   }
 
   private def doPublish(rcp: RemoteCommitPublished, commits: NormalCommits): Unit = {
@@ -956,17 +959,33 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
     // So an output of each HTLC of ours is watched on its own: a preimage is a proof of a payment which we send, and a payment which we relay is fulfilled for us with it
     // It is watched until a tx which takes it is confirmed, whatever is known about its HTLC by then: an app which is started is to see that tx once again for a channel to get done
     for ((_, outPoint) <- Closing.outgoingHtlcOutputs(commits, rcp.commitTx) if !rcp.irrevocablySpent.contains(outPoint)) LNParams.chainWallets.watcher ! WatchSpent(receiver, rcp.commitTx, outPoint.index.toInt, BITCOIN_OUTPUT_SPENT)
+    // The same for an output of an incoming HTLC whose preimage is not known yet
+    for ((_, outPoint) <- Closing.incomingHtlcOutputs(commits, rcp.commitTx) if !rcp.irrevocablySpent.contains(outPoint)) LNParams.chainWallets.watcher ! WatchSpent(receiver, rcp.commitTx, outPoint.index.toInt, BITCOIN_OUTPUT_SPENT)
   }
 
   private def remoteCommitsPublished(closing: DATA_CLOSING): List[RemoteCommitPublished] = closing.remoteCommitPublished.toList ++ closing.nextRemoteCommitPublished
 
   private def isRemoteCommitDone(closing: DATA_CLOSING, tip: Long): Boolean = remoteCommitsPublished(closing).exists(Closing.isRemoteCommitDone(closing.commitments, _, tip))
 
-  private def removeFromDb(data1: HasNormalCommitments): Unit = bag.db txWrap {
-    // We only remove a channel from db here, it will disapper on next restart
-    // A short id from a channel update is not used here: it may be an alias which a peer has chosen
-    bag.rmHtlcInfos(ChannelNormal htlcInfoId data1.commitments)
-    bag.delete(data1.channelId)
+  // A channel which is removed stays in memory until an app is stopped and still gets new blocks
+  // It may be stored once again after that, on a new address of a peer for one: it is not in a database only until then
+  private var isRemovedFromDb: Boolean = false
+
+  override def StoreBecomeSend(data1: PersistentChannelData, state1: Int, lnMessage: LightningMessage*): Unit = {
+    isRemovedFromDb = false
+    super.StoreBecomeSend(data1, state1, lnMessage:_*)
+  }
+
+  private def removeFromDb(data1: HasNormalCommitments): Unit = {
+    bag.db txWrap {
+      // We only remove a channel from db here, it will disapper on next restart
+      // A short id from a channel update is not used here: it may be an alias which a peer has chosen
+      bag.rmHtlcInfos(ChannelNormal htlcInfoId data1.commitments)
+      bag.delete(data1.channelId)
+    }
+
+    // This is set only once a channel is removed for sure: it is tried once again on a next block otherwise
+    isRemovedFromDb = true
   }
 
   private def doPublish(rcp: RevokedCommitPublished): Unit = {

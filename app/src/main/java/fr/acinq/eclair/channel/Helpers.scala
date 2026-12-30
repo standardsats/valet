@@ -348,6 +348,32 @@ object Helpers {
       remoteCommitOutputs(cs, remoteCommit).zipWithIndex.collect { case (CommitmentOutputLink(_, _, CommitmentOutput.InHtlc(htlc)), index) => htlc.add -> OutPoint(tx, index) }
     }
 
+    // HTLCs which a peer has sent to us and which have outputs in a commit tx: we take such an output with a preimage, and a preimage may come long after a channel is closed
+    // A payment which we relay is fulfilled by a next node whenever it likes, and a peer takes an output back only after a timeout
+    def incomingHtlcOutputs(cs: NormalCommits, tx: Transaction): Seq[(UpdateAddHtlc, OutPoint)] = remoteCommitOf(cs, tx).toSeq.flatMap { remoteCommit =>
+      remoteCommitOutputs(cs, remoteCommit).zipWithIndex.collect { case (CommitmentOutputLink(_, _, CommitmentOutput.OutHtlc(htlc)), index) => htlc.add -> OutPoint(tx, index) }
+    }
+
+    // The same for our commit tx: each such output has a tx which both sides have signed, it needs a preimage to be sent
+    // An info of such a tx has no id of its HTLC, so an HTLC is found by what a script of its output has: a hash and an expiry, and by an amount
+    // Parts of one payment may be the same in all of these: each of them gets an output of its own then, whichever it is
+    def incomingHtlcOutputs(localCommit: LocalCommit): Seq[(UpdateAddHtlc, OutPoint)] = {
+      val infos = localCommit.publishableTxs.htlcTxsAndSigs.collect { case HtlcTxAndSigs(info: HtlcSuccessTx, _, _) => info }
+      val sameAdds = localCommit.spec.incomingAdds.toSeq.groupBy(add => (add.paymentHash, add.amountMsat.truncateToSatoshi, add.cltvExpiry.underlying)).toSeq
+
+      sameAdds.flatMap { case ((paymentHash, amount, expiry), adds) =>
+        val expirySlice = Scripts.encodeNumber(expiry) :: OP_CHECKLOCKTIMEVERIFY :: Nil
+        val outPoints = infos.filter(info => info.paymentHash == paymentHash && info.input.txOut.amount == amount && Script.parse(info.input.redeemScript).containsSlice(expirySlice)).map(_.input.outPoint)
+        adds.sortBy(_.id) zip outPoints.sortBy(_.index)
+      }
+    }
+
+    // A script of such an output has no last block for a preimage, so this is a rule of a wallet and not of a protocol: a channel is not kept forever for an output which nobody takes
+    // A peer could take outputs of all these HTLCs back long ago, and a payment which we relay is resolved further well before that, so a preimage which comes now is most likely of no use
+    val fulfillWaitBlocks: Int = LNParams.blocksPerDay * 14
+
+    def isTooLateToFulfill(adds: Iterable[UpdateAddHtlc], tip: Long): Boolean = adds.forall(add => tip > add.cltvExpiry.underlying + fulfillWaitBlocks)
+
     def remoteCommitOf(cs: NormalCommits, tx: Transaction): Option[RemoteCommit] = {
       val remoteCommits = cs.remoteCommit +: cs.remoteNextCommitInfo.left.toSeq.map(_.nextRemoteCommit)
       remoteCommits.find(_.txid == tx.txid)
@@ -671,9 +697,18 @@ object Helpers {
 
     // An output of our HTLC may have no tx of ours which takes it back, and a peer can still take it with a preimage
     // A channel is not done while such an output is there, until its payment is resolved and it is too late for anyone to take it within a protocol
+    // An output of an HTLC which a peer has sent to us keeps a channel too, until someone takes it or until it is too late for a preimage to come
     def isRemoteCommitDone(cs: NormalCommits, remoteCommitPublished: RemoteCommitPublished, tip: Long): Boolean = isRemoteCommitDone(remoteCommitPublished) && {
       val abandoned = abandonedOutgoingHtlcs(cs, remoteCommitPublished, tip).toSet
-      unclaimedOutgoingHtlcs(cs, remoteCommitPublished).forall { case pair @ (add, _) => cs.postCloseOutgoingResolvedIds.contains(add.id) && abandoned.contains(pair) }
+      val openIncoming = incomingHtlcOutputs(cs, remoteCommitPublished.commitTx).filterNot { case (_, outPoint) => remoteCommitPublished.irrevocablySpent contains outPoint }
+      val isOutgoingDone = unclaimedOutgoingHtlcs(cs, remoteCommitPublished).forall { case pair @ (add, _) => cs.postCloseOutgoingResolvedIds.contains(add.id) && abandoned.contains(pair) }
+      isOutgoingDone && isTooLateToFulfill(openIncoming.map(_._1), tip)
+    }
+
+    // Our commit tx may have an output of an HTLC whose preimage is not known yet: no tx of ours takes it then, but a channel is not done while it can still be taken with a preimage
+    def isLocalCommitDone(cs: NormalCommits, localCommitPublished: LocalCommitPublished, tip: Long): Boolean = isLocalCommitDone(localCommitPublished) && {
+      val openIncoming = incomingHtlcOutputs(cs.localCommit).filterNot { case (_, outPoint) => localCommitPublished.irrevocablySpent contains outPoint }
+      isTooLateToFulfill(openIncoming.map(_._1), tip)
     }
 
     def isRevokedCommitDone(revokedCommitPublished: RevokedCommitPublished): Boolean = {
@@ -698,7 +733,10 @@ object Helpers {
     if (isFeeDefineable) {
       val outPoint = tx.txIn.head.outPoint
       val chanTxMap = (data.balanceRefunds ++ data.paymentLeftoverRefunds).map(channelTx => channelTx.txid -> channelTx).toMap
-      val parent = if (isCommitTx) Some(data.commitments.commitInput.txOut) else chanTxMap.get(outPoint.txid).map(_ txOut outPoint.index.toInt)
+      // A tx of a peer which takes an output of a commit tx is seen here too, its fee is not ours
+      // A tx of ours may be unknown: it was made at another feerate before a wallet was restored, so it is also known by where it pays
+      val isOurs = isCommitTx || chanTxMap.contains(tx.txid) || tx.txOut.forall(_.publicKeyScript == data.commitments.localParams.defaultFinalScriptPubKey)
+      val parent = if (isCommitTx) Some(data.commitments.commitInput.txOut) else chanTxMap.get(outPoint.txid).filter(_ => isOurs).map(_ txOut outPoint.index.toInt)
       parent.map(_.amount - tx.txOut.map(_.amount).sum)
     } else None
   }
