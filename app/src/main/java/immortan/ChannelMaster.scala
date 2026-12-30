@@ -3,10 +3,10 @@ package immortan
 import java.util.concurrent.atomic.AtomicLong
 
 import com.google.common.cache.LoadingCache
-import fr.acinq.bitcoin.ByteVector32
+import fr.acinq.bitcoin.{ByteVector32, Transaction}
 import fr.acinq.bitcoin.Crypto.{PrivateKey, PublicKey}
 import fr.acinq.eclair._
-import fr.acinq.eclair.blockchain.TxConfirmedAt
+import fr.acinq.eclair.blockchain.{BroadcastResult, TxConfirmedAt}
 import fr.acinq.eclair.channel._
 import fr.acinq.eclair.payment.Bolt11Invoice.ExtraHop
 import fr.acinq.eclair.payment.{IncomingPaymentPacket, Bolt11Invoice}
@@ -212,6 +212,24 @@ class ChannelMaster(val payBag: PaymentBag, val chanBag: ChannelBag, val dataBag
 
   // CHANNEL MANAGEMENT
 
+  // A given tx is sent only after channels whose funding tx it cancels have stored that, `lostTxids` are txs which can not be confirmed together with it
+  def cancelFunding(cancelTx: Transaction, lostTxids: Set[ByteVector32])(broadcast: => Future[BroadcastResult]): Future[BroadcastResult] = {
+    // A tx which cancels a funding tx may be replaced too, for example by one with a higher fee: a channel must know each of them
+    def isCancelled(chan: Channel): Boolean = chan.data match {
+      case wait: DATA_WAIT_FOR_FUNDING_CONFIRMED => (wait.commitments.commitInput.outPoint.txid :: wait.cancelTxs.map(_.txid)).exists(lostTxids.contains)
+      case _ => false
+    }
+
+    Future(for (chan <- all.values if isCancelled(chan)) chan doProcess CMD_CANCEL_FUNDING(cancelTx)).flatMap(_ => broadcast).map { result =>
+      // If it is not known whether a tx is sent then it may be confirmed
+      result match { case BroadcastResult.NotSent | _: BroadcastResult.ExplicitRejected => keepFunding(cancelTx) case _ => }
+      result
+    }
+  }
+
+  // This tx is not sent, so a funding tx may still be confirmed
+  def keepFunding(cancelTx: Transaction): Unit = for (chan <- allNormal) chan process CMD_KEEP_FUNDING(cancelTx)
+
   override def becomeShutDown: Unit = {
     shuttingDown = true
     // Outgoing FSMs won't receive anything without channel listeners
@@ -387,6 +405,7 @@ class ChannelMaster(val payBag: PaymentBag, val chanBag: ChannelBag, val dataBag
     case (_, _, nextNc: DATA_NORMAL, _, _) if nextNc.localShutdown.nonEmpty => next(stateUpdateStream)
     case (_, _: DATA_NORMAL, _: DATA_NEGOTIATING, _, _) => next(stateUpdateStream)
     case (_, _, _, prev, CLOSING) if prev != CLOSING => next(stateUpdateStream)
+    case (_, prev: DATA_WAIT_FOR_FUNDING_CONFIRMED, wait: DATA_WAIT_FOR_FUNDING_CONFIRMED, _, _) if prev.cancelTxs != wait.cancelTxs => next(stateUpdateStream)
 
     case (_, prevHc: HostedCommits, nextHc: HostedCommits, _, _)
       if prevHc.error.isEmpty && nextHc.error.nonEmpty =>

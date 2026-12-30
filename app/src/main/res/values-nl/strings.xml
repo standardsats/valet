@@ -194,6 +194,7 @@
     <string name="tx_send_again">Opnieuw verzenden</string>
     <string name="tx_not_seen_explain">Andere servers hebben deze transactie nog niet: %1$s\n\nDe munten blijven gereserveerd, dus een nieuwe betaling gebruikt alleen andere munten. De portemonnee zoekt en verzendt de transactie opnieuw telkens als er verbinding is. U kunt ook op Opnieuw verzenden tikken in de transactie.</string>
     <string name="tx_not_seen_reason">Een server meldt: %1$s</string>
+    <string name="tx_rejected_explain">Deze transactie is geweigerd nadat deze als verzonden was getoond: %1$s\n\nZe wordt niet bewaard en de munten kunnen weer worden uitgegeven.</string>
 
     <string name="popup_retry">Probeer betaling opnieuw</string>
     <string name="popup_view_invoice">Bekijk factuur</string>
@@ -407,6 +408,7 @@
     <string name="ln_info_await_close">Wachtende op geforceerd afsluiten&#8230;</string>
     <string name="ln_info_shutdown">Afsluitende&#8230;</string>
     <string name="ln_info_opening">Openende&#8230;</string>
+    <string name="ln_info_funding_cancelled">Openen is geannuleerd</string>
 
     <string name="ln_hosted_chan_drain_impossible_few_funds">Gelden kunnen op dit moment niet van dit gehost kanaal worden gedraineerd omdat het bedrag dat het bevat te klein is.</string>
     <string name="ln_hosted_chan_drain_impossible_no_chans">Gelden kunnen op dit moment niet van dit gehost kanaal worden gedraineerd omdat er geen normale kanalen geschikt zijn om te ontvangen.</string>

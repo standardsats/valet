@@ -52,6 +52,9 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
     if (watchSpent) LNParams.chainWallets.watcher ! WatchSpent(receiver, cs.commitInput.outPoint.txid, cs.commitInput.outPoint.index.toInt, cs.commitInput.txOut.publicKeyScript, cs.commitInput.txOut.amount, BITCOIN_FUNDING_SPENT)
   }
 
+  def watchCancelled(cancelTx: Transaction): Unit =
+    LNParams.chainWallets.watcher ! WatchConfirmed(receiver, cancelTx, BITCOIN_TX_CONFIRMED(cancelTx), minDepth = LNParams.minDepthBlocks)
+
   def doProcess(change: Any): Unit =
     Tuple3(data, change, state) match {
 
@@ -178,6 +181,24 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
         StoreBecomeSend(data1, WAIT_FUNDING_DONE, fundingSigned)
 
       // AWAITING CONFIRMATION
+
+      case (wait: DATA_WAIT_FOR_FUNDING_CONFIRMED, CMD_CANCEL_FUNDING(cancelTx), SLEEPING | WAIT_FUNDING_DONE) if !wait.cancelTxs.contains(cancelTx) =>
+        // This is stored before anyone gets that tx: a channel would send its funding tx again otherwise, and would wait for it forever
+        StoreBecomeSend(wait.copy(cancelTxs = wait.cancelTxs :+ cancelTx), state)
+        watchCancelled(cancelTx)
+
+
+      case (wait: DATA_WAIT_FOR_FUNDING_CONFIRMED, CMD_KEEP_FUNDING(cancelTx), SLEEPING | WAIT_FUNDING_DONE) if wait.cancelTxs.contains(cancelTx) =>
+        // A watch stays: a server may have refused a tx and kept it
+        StoreBecomeSend(wait.copy(cancelTxs = wait.cancelTxs diff List(cancelTx)), state)
+
+
+      case (wait: DATA_WAIT_FOR_FUNDING_CONFIRMED, WatchEventConfirmed(BITCOIN_TX_CONFIRMED(cancelTx), _, _), SLEEPING | WAIT_FUNDING_DONE) =>
+        LNParams.logBag.put("channel-funding-cancelled", s"${wait.commitments.commitInput.outPoint.txid} by ${cancelTx.txid} in state=$state")
+        // There is nothing to get back from this channel: its funding tx can not be confirmed, so a wallet has all the coins
+        BECOME(wait.copy(cancelTxs = (wait.cancelTxs :+ cancelTx).distinct), CLOSING)
+        removeFromDb(wait)
+
 
       case (wait: DATA_WAIT_FOR_FUNDING_CONFIRMED, event: WatchEventConfirmed, SLEEPING | WAIT_FUNDING_DONE) =>
         LNParams.logBag.put("channel-funding-confirmed", s"${event.txConfirmedAt.tx.txid} at height=${event.txConfirmedAt.blockHeight} in state=$state")
@@ -500,8 +521,10 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
       case (wait: DATA_WAIT_FOR_FUNDING_CONFIRMED, _: ChannelReestablish, SLEEPING | WAIT_FUNDING_DONE) =>
         // We put back the watch (operation is idempotent) because corresponding event may have been already fired while we were in SLEEPING state
         LNParams.chainWallets.watcher ! WatchConfirmed(receiver, wait.commitments.commitInput.outPoint.txid, wait.commitments.commitInput.txOut.publicKeyScript, LNParams.minDepthBlocks, BITCOIN_FUNDING_DEPTHOK)
+        wait.cancelTxs.foreach(watchCancelled)
         // Getting remote ChannelReestablish means our chain wallet is online (since we start connecting channels only after it becomes online), it makes sense to retry a funding broadcast here
-        wait.fundingTx.foreach(LNParams.chainWallets.lnWallet.broadcast)
+        // A funding tx which is being cancelled would compete with a tx which takes its coins back
+        if (wait.cancelTxs.isEmpty) wait.fundingTx.foreach(LNParams.chainWallets.lnWallet.broadcast)
         BECOME(wait, WAIT_FUNDING_DONE)
 
 
@@ -735,6 +758,7 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
 
       case (null, data1: DATA_WAIT_FOR_FUNDING_CONFIRMED, -1) =>
         watchConfirmedSpent(data1.commitments, watchConfirmed = true, watchSpent = true)
+        data1.cancelTxs.foreach(watchCancelled)
         BECOME(data1, SLEEPING)
 
 
@@ -818,6 +842,8 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
     case _: DATA_WAIT_FOR_REMOTE_PUBLISH_FUTURE_COMMITMENT => throw CMDException(CMD_CLOSE.AWAITING_REMOTE_FORCE_CLOSE, cmd)
     case closing: DATA_CLOSING if closing.futureRemoteCommitPublished.isDefined => throw CMDException(CMD_CLOSE.AWAITING_REMOTE_FORCE_CLOSE, cmd)
     case closing: DATA_CLOSING if closing.localCommitPublished.isDefined => throw CMDException(CMD_CLOSE.ALREADY_IN_PROGRESS, cmd)
+    // Our commit tx spends a funding tx which is being cancelled: a channel would wait for it forever and forget about that
+    case wait: DATA_WAIT_FOR_FUNDING_CONFIRMED if wait.cancelTxs.nonEmpty => throw CMDException(CMD_CLOSE.ALREADY_IN_PROGRESS, cmd)
 
     case _ =>
       val commitTx = data1.commitments.localCommit.publishableTxs.commitTx.tx
@@ -928,11 +954,11 @@ abstract class ChannelNormal(bag: ChannelBag) extends Channel {
 
   private def isRemoteCommitDone(closing: DATA_CLOSING): Boolean = remoteCommitsPublished(closing).exists(Closing.isRemoteCommitDone(closing.commitments, _))
 
-  private def removeFromDb(closing: DATA_CLOSING): Unit = bag.db txWrap {
+  private def removeFromDb(data1: HasNormalCommitments): Unit = bag.db txWrap {
     // We only remove a channel from db here, it will disapper on next restart
     // A short id from a channel update is not used here: it may be an alias which a peer has chosen
-    bag.rmHtlcInfos(ChannelNormal htlcInfoId closing.commitments)
-    bag.delete(closing.channelId)
+    bag.rmHtlcInfos(ChannelNormal htlcInfoId data1.commitments)
+    bag.delete(data1.channelId)
   }
 
   private def doPublish(rcp: RevokedCommitPublished): Unit = {

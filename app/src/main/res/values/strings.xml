@@ -227,6 +227,7 @@
     <string name="tx_send_again">Send again</string>
     <string name="tx_not_seen_explain">Other servers do not have this transaction yet: %1$s\n\nIts coins stay reserved, so a new payment only uses other coins. The wallet looks for it again and sends it again each time it connects. You can also tap Send again in the transaction.</string>
     <string name="tx_not_seen_reason">A server says: %1$s</string>
+    <string name="tx_rejected_explain">This transaction was refused after it was shown as sent: %1$s\n\nIt is not kept, and its coins can be spent again.</string>
 
     <string name="popup_retry">Retry payment</string>
     <string name="popup_view_invoice">View invoice</string>
@@ -450,6 +451,7 @@
     <string name="ln_info_await_close">Awaiting force-close&#8230;</string>
     <string name="ln_info_shutdown">Shutting down&#8230;</string>
     <string name="ln_info_opening">Opening&#8230;</string>
+    <string name="ln_info_funding_cancelled">Opening is cancelled</string>
 
     <string name="ln_hosted_chan_drain_impossible_few_funds">Funds can not be drained from this hosted channel at the moment because an amount it contains is too small.</string>
     <string name="ln_hosted_chan_drain_impossible_no_chans">Funds can not be drained from this hosted channel at the moment because there are no normal channels capable of receiving.</string>

@@ -208,6 +208,7 @@ class ChanActivity extends ChanErrorHandlerActivity with ChoiceReceiver with Has
       } else {
         val closeInfoRes = chan.data match {
           case _: DATA_WAIT_FOR_REMOTE_PUBLISH_FUTURE_COMMITMENT => ln_info_await_close
+          case _: DATA_WAIT_FOR_FUNDING_CONFIRMED => ln_info_funding_cancelled
           case close: DATA_CLOSING if close.remoteCommitPublished.nonEmpty => ln_info_close_remote
           case close: DATA_CLOSING if close.nextRemoteCommitPublished.nonEmpty => ln_info_close_remote
           case close: DATA_CLOSING if close.futureRemoteCommitPublished.nonEmpty => ln_info_close_remote

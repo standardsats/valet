@@ -126,6 +126,15 @@ class BroadcastCheckSpec {
     }
   }
 
+  // One who sends a tx has been told that it is sent by then, so this must be told too: nobody has this tx
+  @Test
+  def rejectionWhichComesTooLateIsTold: Unit = withNetwork("a", "b", "c") { (servers, system, _) =>
+    servers.head.behaviour = RejectsLate("min relay fee not met, 100 < 141", delay = 500L)
+    val run = new Run(servers, Nil, Set.empty, isNew = true, system, Timing(lookups = Seq(50.millis, 3.seconds), answer = 100.millis, lastAnswer = 200.millis))
+    assertEquals(sentTo("a") :: ok :: Answer(tx.txid, Some(Error(1, "min relay fee not met, 100 < 141"))) :: Nil, run.all)
+    assertEquals(Vector(1, 0, 0), servers.map(_.broadcasted.size))
+  }
+
   // A first server has taken a tx, so it may be confirmed in spite of what a second one says
   @Test
   def reasonOfSecondServerIsTold: Unit = withNetwork("a", "b", "c") { (servers, system, _) =>

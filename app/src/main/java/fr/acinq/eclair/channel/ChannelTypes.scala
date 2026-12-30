@@ -95,6 +95,10 @@ case class HC_CMD_RESIZE(delta: Satoshi) extends Command
 case class HC_CMD_MARGIN(newCapacity: Satoshi, newRate: MilliSatoshi) extends Command
 // HTLCs which we have sent in a hosted channel and which have timed out, with preimages which were found for them elsewhere
 case class HC_CMD_EXPIRED_CHECKED(sentExpired: Set[UpdateAddHtlc], preimages: Map[ByteVector32, ByteVector32]) extends Command
+// We are about to send a tx which makes it impossible to confirm a funding tx, for example it takes the same coins back to a wallet
+case class CMD_CANCEL_FUNDING(cancelTx: Transaction) extends Command
+// Nobody has got that tx after all
+case class CMD_KEEP_FUNDING(cancelTx: Transaction) extends Command
 case object CMD_SOCKET_OFFLINE extends Command
 case object CMD_SOCKET_ONLINE extends Command
 case object CMD_CHECK_FEERATE extends Command
@@ -160,8 +164,9 @@ final case class DATA_WAIT_FOR_FUNDING_SIGNED(remoteInfo: RemoteNodeInfo, channe
                                               fundingTxFee: Satoshi, localSpec: CommitmentSpec, localCommitTx: CommitTx, remoteCommit: RemoteCommit, channelFlags: Byte,
                                               channelFeatures: ChannelFeatures, lastSent: FundingCreated) extends ChannelData
 
+// Once any of `cancelTxs` is confirmed a funding tx never can be, until then it is not known which one gets to a block
 final case class DATA_WAIT_FOR_FUNDING_CONFIRMED(commitments: NormalCommits, fundingTx: Option[Transaction], waitingSince: Long, lastSent: Either[FundingCreated, FundingSigned],
-                                                 deferred: Option[FundingLocked] = None) extends ChannelData with HasNormalCommitments {
+                                                 deferred: Option[FundingLocked] = None, cancelTxs: List[Transaction] = Nil) extends ChannelData with HasNormalCommitments {
 
   // Remote peer may send a tx which is unrelated to our agreed upon channel funding, that is, we won't be able to spend our commit tx, check this right away!
   def checkSpend(tx: Transaction): Unit = Transaction.correctlySpends(commitments.localCommit.publishableTxs.commitTx.tx, Seq(tx), ScriptFlags.STANDARD_SCRIPT_VERIFY_FLAGS)

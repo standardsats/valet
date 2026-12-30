@@ -170,6 +170,7 @@
     <string name="tx_send_again">Надіслати знову</string>
     <string name="tx_not_seen_explain">На інших серверах цієї транзакції ще немає: %1$s\n\nЇї монети залишаються в резерві, тому новий платіж використовує лише інші монети. Гаманець шукає її та надсилає знову під час кожного підключення. Також можна натиснути «Надіслати знову» в самій транзакції.</string>
     <string name="tx_not_seen_reason">Відповідь сервера: %1$s</string>
+    <string name="tx_rejected_explain">Цю транзакцію було відхилено після того, як її показано надісланою: %1$s\n\nЇї не збережено, її монети знову можна витратити.</string>
     <string name="popup_retry">Повторити платіж</string>
     <string name="popup_view_invoice">Переглянути інвойс</string>
     <string name="popup_run_action"><![CDATA[виконати&#160;дію&#160;платежу]]></string>
@@ -381,6 +382,7 @@
     <string name="ln_info_await_close">Очікування примусового закриття…</string>
     <string name="ln_info_shutdown">Закриття…</string>
     <string name="ln_info_opening">Відкриття…</string>
+    <string name="ln_info_funding_cancelled">Відкриття скасовано</string>
     <string name="ln_hosted_chan_drain_impossible_few_funds">Зараз неможливо переказати кошти з цього hosted-каналу, оскільки сума в ньому замала.</string>
     <string name="ln_hosted_chan_drain_impossible_no_chans">Зараз неможливо переказати кошти з цього hosted-каналу, оскільки немає звичайних каналів, здатних їх отримати.</string>
     <string name="ln_hosted_chan_remove_impossible">Зараз неможливо видалити цей hosted-канал, оскільки він містить незавершені платежі. Зачекайте, доки їх буде завершено.</string>

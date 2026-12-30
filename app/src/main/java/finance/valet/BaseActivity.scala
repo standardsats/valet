@@ -11,8 +11,9 @@ import android.graphics.{Bitmap, Color}
 import android.net.Uri
 import android.os.{Build, Bundle}
 import android.text.method.LinkMovementMethod
-import android.text.{Editable, Spanned, TextUtils, TextWatcher}
+import android.text.{Editable, InputType, Spanned, TextUtils, TextWatcher}
 import android.view.View.OnClickListener
+import android.view.inputmethod.EditorInfo
 import android.view.{View, ViewGroup, WindowManager}
 import android.widget._
 import androidx.appcompat.app.{AlertDialog, AppCompatActivity}
@@ -374,19 +375,37 @@ trait BaseActivity extends AppCompatActivity { me =>
 
     case Success(secret) =>
       val content = new TitleView(me getString settings_view_revocery_phrase_ext)
-      getWindow.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
-      new AlertDialog.Builder(me).setView(content.asDefView).show setOnDismissListener new DialogInterface.OnDismissListener {
-        override def onDismiss(dialog: DialogInterface): Unit = {
-          getWindow.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
-          afterDismiss(secret.mnemonic)
-        }
-      }
+      protectSecrets(new AlertDialog.Builder(me).setView(content.asDefView).create, afterDismiss(secret.mnemonic)).show
 
       // Seed words are display-only here and must never end up in the clipboard
       for (mnemonicWord ~ mnemonicIndex <- secret.mnemonic.zipWithIndex) {
         val item = s"<font color=$cardZero>${mnemonicIndex + 1}</font> $mnemonicWord"
         addFlowChip(content.flow, item, R.drawable.border_green, _ => ())
       }
+  }
+
+  // A dialog has a window of its own which does not get flags of an activity, so both are protected from screenshots and screen sharing for as long as a dialog is there
+  // This must be called before a dialog is shown
+  def protectSecrets(alert: AlertDialog, afterDismiss: => Unit): AlertDialog = {
+    val secure = WindowManager.LayoutParams.FLAG_SECURE
+    for (window <- getWindow :: alert.getWindow :: Nil) window.setFlags(secure, secure)
+
+    alert setOnDismissListener new DialogInterface.OnDismissListener {
+      override def onDismiss(dialog: DialogInterface): Unit = {
+        getWindow.clearFlags(secure)
+        afterDismiss
+      }
+    }
+
+    alert
+  }
+
+  // What is typed here must not get to a dictionary of a keyboard, to an autofill service or to a saved state of an activity
+  def makeSensitive(input: EditText): Unit = {
+    input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) input.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO)
+    input.setImeOptions(input.getImeOptions | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING)
+    input.setSaveEnabled(false)
   }
 
   // Snackbar
@@ -479,12 +498,13 @@ trait BaseActivity extends AppCompatActivity { me =>
 
   def getNeutralButton(alert: AlertDialog): Button = alert.getButton(DialogInterface.BUTTON_NEUTRAL)
 
-  def mkCheckForm(ok: AlertDialog => Unit, no: => Unit, bld: AlertDialog.Builder, okRes: Int, noRes: Int): AlertDialog = {
+  def mkCheckForm(ok: AlertDialog => Unit, no: => Unit, bld: AlertDialog.Builder, okRes: Int, noRes: Int, hasSecrets: Boolean = false): AlertDialog = {
     // Create alert dialog where NEGATIVE button removes a dialog AND calls a respected provided function
     // both POSITIVE and NEGATIVE buttons may be omitted by providing -1 as their resource ids
     if (-1 != noRes) bld.setNegativeButton(noRes, null)
     if (-1 != okRes) bld.setPositiveButton(okRes, null)
-    val alert = showForm(bld.create)
+    val created = bld.create
+    val alert = showForm(if (hasSecrets) protectSecrets(created, none) else created)
 
     val posAct = onButtonTap {
       ok(alert)
@@ -773,9 +793,13 @@ trait BaseActivity extends AppCompatActivity { me =>
       override def onValueChange(slider: Slider, value: Float, fromUser: Boolean): Unit = {
         val feeratePerByte = FeeratePerByte(math.round(value * 1000F).toLong.msat)
         rate = FeeratePerKw(feeratePerByte)
+        onRateChange
         worker addWork "SLIDER-CHANGE"
       }
     }
+
+    // A tx which is shown at this point has another feerate
+    def onRateChange: Unit = none
   }
 
   // Chan TX popup for signing and hardware wallets

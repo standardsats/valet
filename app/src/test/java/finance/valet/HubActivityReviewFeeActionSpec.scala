@@ -197,4 +197,12 @@ class HubActivityReviewFeeActionSpec {
     assertTrue(unknown.contains("kind=Transport"))
     assertFalse(unknown.contains("temporary backend issue"))
   }
+
+  // A wallet has no connection, so it was not sent to anyone
+  @Test
+  def broadcastDiagnosticsCoverDisconnectedWallet: Unit = {
+    val notSent = HubActivity.rbfBroadcastDiagnostic(flow = "cancel", previousTxid = tx.txid, candidateTxid = ByteVector32.One, requestedRate = FeeratePerKw(250.sat), result = BroadcastResult.NotSent)
+    assertTrue(notSent.contains("outcome=not-sent"))
+    assertFalse(BroadcastResult.NotSent.isAccepted)
+  }
 }

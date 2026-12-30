@@ -14,7 +14,7 @@ import scala.collection.JavaConverters._
 class SentTxStringsSpec {
   // Names of texts and how many values each of them has
   private val keys = Map("tx_state_checking" -> 0, "tx_state_not_seen" -> 0, "tx_state_seen" -> 0, "tx_send_again" -> 0, "tx_not_seen_explain" -> 1,
-    "tx_not_seen_reason" -> 1, "dialog_send_btc_paid_unseen" -> 1, "dialog_send_btc_pay_again" -> 0, "ln_info_tx_not_seen" -> 0)
+    "tx_not_seen_reason" -> 1, "tx_rejected_explain" -> 1, "ln_info_funding_cancelled" -> 0, "dialog_send_btc_paid_unseen" -> 1, "dialog_send_btc_pay_again" -> 0, "ln_info_tx_not_seen" -> 0)
 
   private lazy val resources: Path = {
     val fromModule = Paths.get("src/main/res")

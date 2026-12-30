@@ -174,6 +174,41 @@ class ChannelTxSpec {
     app.assertNotSentAgain(child, height = 5)
   }
 
+  // These wait for a block, or for a parent tx to be deep enough, and are not sent to anyone before that
+  @Test
+  def delayedTxIsForgottenOnceItsOutputIsTaken: Unit = {
+    val witness = ScriptWitness(ByteVector.fill(72)(0) :: Crypto.PrivateKey(ByteVector32(ByteVector.fill(32)(1))).publicKey.value :: Nil)
+    def delayed(sequence: Long, lockTime: Long): Transaction = claim.copy(txIn = claim.txIn.map(_.copy(sequence = sequence, witness = witness)), lockTime = lockTime)
+
+    for (tx <- Seq(delayed(sequence = 0L, lockTime = 5L), delayed(sequence = 5L, lockTime = 0L))) withApp("a", "b", "c") { (app, network) =>
+      val child = spend(tx, index = 0, toScript = 103).copy(lockTime = 5L)
+      val childOfDelayed = child.copy(txIn = child.txIn.map(_.copy(sequence = 0L)))
+      app.watcher ! WatchSpent(app.channel, commitTx, 0, BITCOIN_OUTPUT_SPENT)
+      app.publish(tx, childOfDelayed)
+      app.blocks(3)
+
+      network.update { network.mined += rival -> 3 }
+      eventually("a proof is asked for")(app.servers.exists(_.proven contains rival.txid.toHex))
+      app.assertNotSentAgain(tx, height = 4)
+      app.assertNotSentAgain(childOfDelayed, height = 5)
+      // A depth of a parent tx is asked for before a tx is sent
+      Thread sleep 500L
+      assertEquals(0, app.broadcasted(tx))
+      assertEquals(0, app.broadcasted(childOfDelayed))
+    }
+  }
+
+  // The same txs are sent if nobody takes their output
+  @Test
+  def delayedTxIsSentInTime: Unit = for (lockTime <- Seq(3L, 5L)) withApp("a", "b", "c") { (app, _) =>
+    val tx = claim.copy(txIn = claim.txIn.map(_.copy(sequence = 0L)), lockTime = lockTime)
+    app.publish(tx)
+    app.assertNotSentAgain(tx, height = 2)
+    assertEquals(0, app.broadcasted(tx))
+    app.blocks(lockTime.toInt)
+    eventually("a tx is sent")(app.connected.forall(_.broadcasted contains tx))
+  }
+
   @Test
   def ownServerIsTheOnlyOneWhichIsUsed: Unit = for (behaviour <- Seq(Honest, Discards)) withKnownServers(1, "a", "b", "c") { (app, _) =>
     app.servers.head.behaviour = behaviour

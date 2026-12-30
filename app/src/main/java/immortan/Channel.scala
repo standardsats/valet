@@ -47,8 +47,9 @@ object Channel {
     case _ => false
   }
 
+  // A wallet has coins of a funding tx which is being cancelled, so a channel must not count them too
   def isWaiting(chan: Channel): Boolean = chan.data match {
-    case _: DATA_WAIT_FOR_FUNDING_CONFIRMED => true
+    case wait: DATA_WAIT_FOR_FUNDING_CONFIRMED => wait.cancelTxs.isEmpty
     case _: DATA_WAIT_FOR_FUNDING_LOCKED => true
     case _ => false
   }
