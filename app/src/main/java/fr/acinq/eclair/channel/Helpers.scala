@@ -383,8 +383,24 @@ object Helpers {
 
     // A preimage which arrives after a force-close changes only the HTLC claims: the claim of our main output can be in the chain already,
     // a new claim with another feerate would have another txid and would never confirm, and confirmed spends stay valid
+    // A claim of an HTLC which was made before stays too: a timeout tx may be in the chain already, and it is the one which is looked for once it is confirmed
     def withNewHtlcClaims(published: RemoteCommitPublished, recomputed: RemoteCommitPublished): RemoteCommitPublished =
-      recomputed.copy(claimMainOutputTx = published.claimMainOutputTx orElse recomputed.claimMainOutputTx, irrevocablySpent = published.irrevocablySpent)
+      published.copy(claimMainOutputTx = published.claimMainOutputTx orElse recomputed.claimMainOutputTx,
+        claimHtlcSuccessTxs = withNewClaims(published.claimHtlcSuccessTxs, recomputed.claimHtlcSuccessTxs),
+        claimHtlcTimeoutTxs = withNewClaims(published.claimHtlcTimeoutTxs, recomputed.claimHtlcTimeoutTxs))
+
+    // The same for our commit tx: txs of HTLCs are signed by both sides and do not change, but txs which take our delayed outputs are made at a current feerate
+    // What is known to be in the chain is kept as well, a channel would never be done without that
+    def withNewHtlcClaims(published: LocalCommitPublished, recomputed: LocalCommitPublished): LocalCommitPublished =
+      published.copy(claimMainDelayedOutputTx = published.claimMainDelayedOutputTx orElse recomputed.claimMainDelayedOutputTx,
+        htlcSuccessTxs = withNewClaims(published.htlcSuccessTxs, recomputed.htlcSuccessTxs), htlcTimeoutTxs = withNewClaims(published.htlcTimeoutTxs, recomputed.htlcTimeoutTxs),
+        claimHtlcDelayedTxs = withNewClaims(published.claimHtlcDelayedTxs, recomputed.claimHtlcDelayedTxs))
+
+    // Txs which were made before, and new ones for outputs which had no tx
+    def withNewClaims(made: List[Transaction], remade: List[Transaction]): List[Transaction] = {
+      val claimed = made.flatMap(_.txIn).map(_.outPoint).toSet
+      made ++ remade.filterNot(_.txIn.exists(claimed contains _.outPoint))
+    }
 
     // Without anchors our main output in their commit pays our wallet key directly and the wallet picks it up
     // With anchors it is a P2WSH with a 1-block CSV which only we can spend, so it has to be swept into our wallet
