@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout
+    android:orientation="vertical"
+    style="@style/FillingView"
+    xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Words are scrolled when a keyboard leaves little room, buttons always stay visible -->
+
+    <ScrollView
+        style="@style/FillingView"
+        android:layout_weight="1"
+        android:scrollbars="none">
+
+        <LinearLayout
+            style="@style/FillingView"
+            android:id="@+id/seedConfirmWords"
+            android:orientation="vertical"/>
+
+    </ScrollView>
+
+    <include
+        layout="@layout/frag_chain_buttons"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="15dp"
+        android:layout_marginBottom="15dp"/>
+
+</LinearLayout>

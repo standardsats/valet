@@ -402,7 +402,10 @@ trait BaseActivity extends AppCompatActivity { me =>
 
   // What is typed here must not get to a dictionary of a keyboard, to an autofill service or to a saved state of an activity
   def makeSensitive(input: EditText): Unit = {
+    val typeface = input.getTypeface
     input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS)
+    // A password input type switches to a monospace font
+    input.setTypeface(typeface)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) input.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO)
     input.setImeOptions(input.getImeOptions | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING)
     input.setSaveEnabled(false)
