@@ -340,12 +340,12 @@ object WalletApp {
 
     val walletExt: WalletExt =
       (WalletExt(wallets = Nil, catcher, sync, electrumPool, watcher, params) /: chainWalletBag.listWallets) {
-        case ext ~ CompleteChainWalletInfo(core: SigningWallet, persistentSigningWalletData, lastBalance, label, false) =>
+        case ext ~ CompleteChainWalletInfo(core: SigningWallet, persistentSigningWalletData, lastBalance, label, false, _, _) =>
           val signingWallet = ext.makeSigningWalletParts(core, lastBalance, label)
           signingWallet.walletRef ! persistentSigningWalletData
           ext.copy(wallets = signingWallet :: ext.wallets)
 
-        case ext ~ CompleteChainWalletInfo(core: WatchingWallet, persistentWatchingWalletData, lastBalance, label, false) =>
+        case ext ~ CompleteChainWalletInfo(core: WatchingWallet, persistentWatchingWalletData, lastBalance, label, false, _, _) =>
           val watchingWallet = ext.makeWatchingWallet84Parts(core, lastBalance, label)
           watchingWallet.walletRef ! persistentWatchingWalletData
           ext.copy(wallets = watchingWallet :: ext.wallets)
@@ -383,7 +383,7 @@ object WalletApp {
         def sameXPub(wallet: ElectrumEclairWallet): Boolean = wallet.ewt.xPub == event.xPub
         LNParams.chainWallets = LNParams.chainWallets.modify(_.wallets.eachWhere(sameXPub).info) using { info =>
           // Coin control is always disabled on start, we update it later with animation to make it noticeable
-          info.copy(lastBalance = event.balance, isCoinControlOn = event.excludedOutPoints.nonEmpty)
+          info.copy(lastBalance = event.balance, isCoinControlOn = event.excludedOutPoints.nonEmpty, waitingChange = event.waitingChange, sentTxs = event.sentTxs)
         }
       }
 
@@ -392,9 +392,13 @@ object WalletApp {
       override def onChainDisconnected: Unit = currentChainNode = None
 
       override def onTransactionReceived(event: TransactionReceived): Unit = {
+        // Coins of a tx which we send are taken off a balance before anyone gets this tx, while a balance before a tx is stored with it
+        val isSentByUs = LNParams.chainWallets.findByPubKey(event.xPub.publicKey).exists(_.info.sentTxs.exists(_.tx.txid == event.tx.txid))
+        val balanceBefore = if (isSentByUs) BaseActivity.totalBalance + event.sent - event.received else BaseActivity.totalBalance
+
         def addChainTx(received: Satoshi, sent: Satoshi, description: TxDescription, isIncoming: Long): Unit = description match {
-          case _: ChanFundingTxDescription => doAddChainTx(received, sent, description, isIncoming, BaseActivity.totalBalance - sent)
-          case _ => doAddChainTx(received, sent, description, isIncoming, BaseActivity.totalBalance)
+          case _: ChanFundingTxDescription => doAddChainTx(received, sent, description, isIncoming, balanceBefore - sent)
+          case _ => doAddChainTx(received, sent, description, isIncoming, balanceBefore)
         }
 
         def doAddChainTx(received: Satoshi, sent: Satoshi, description: TxDescription, isIncoming: Long, totalBalance: MilliSatoshi): Unit = txDataBag.db txWrap {

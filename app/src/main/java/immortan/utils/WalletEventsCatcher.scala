@@ -30,6 +30,7 @@ class WalletEventsCatcher extends Actor {
 
     case event: WalletReady => for (lst <- listeners) lst.onWalletReady(event)
     case event: TransactionReceived => for (lst <- listeners) lst.onTransactionReceived(event)
+    case event: TransactionNotSeen => for (lst <- listeners) lst.onTransactionNotSeen(event)
 
     case event: CurrentBlockCount => for (lst <- listeners) lst.onChainTipKnown(event)
     case event: ElectrumReady => for (lst <- listeners) lst.onChainMasterSelected(event.serverAddress)
@@ -43,6 +44,7 @@ class WalletEventsCatcher extends Actor {
 class WalletEventsListener {
   def onWalletReady(event: WalletReady): Unit = none
   def onTransactionReceived(event: TransactionReceived): Unit = none
+  def onTransactionNotSeen(event: TransactionNotSeen): Unit = none
 
   def onChainTipKnown(event: CurrentBlockCount): Unit = none
   def onChainMasterSelected(event: InetSocketAddress): Unit = none

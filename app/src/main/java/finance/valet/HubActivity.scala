@@ -31,8 +31,8 @@ import fr.acinq.bitcoin._
 import fr.acinq.eclair._
 import fr.acinq.eclair.blockchain.EclairWallet
 import fr.acinq.eclair.blockchain.BroadcastResult
-import fr.acinq.eclair.blockchain.electrum.ElectrumWallet.{GenerateTxResponse, RBFResponse, WalletReady}
-import fr.acinq.eclair.blockchain.electrum.{ElectrumEclairWallet, ElectrumWallet}
+import fr.acinq.eclair.blockchain.electrum.ElectrumWallet.{GenerateTxResponse, RBFResponse, TransactionNotSeen, WalletReady}
+import fr.acinq.eclair.blockchain.electrum.{ElectrumEclairWallet, ElectrumWallet, SentTx}
 import fr.acinq.eclair.blockchain.fee.{FeeratePerByte, FeeratePerKw}
 import fr.acinq.eclair.channel._
 import fr.acinq.eclair.transactions.{LocalFulfill, RemoteFulfill, Scripts}
@@ -121,6 +121,10 @@ object HubActivity {
       val address = publicKeyScriptToAddress(txOut.publicKeyScript, response.data.ewt.chainHash)
       address.getOrElse(txOut.publicKeyScript.toHex) -> txOut.amount.toMilliSatoshi.asSome
     })
+
+  // Payments to given recipients which others are not known to have
+  def unseenPaymentsTo(scripts: Set[ByteVector], sentTxs: List[SentTx]): List[SentTx] =
+    sentTxs.filter(sent => sent.status != SentTx.SEEN && sent.tx.txOut.exists(scripts contains _.publicKeyScript))
 
   def shouldHideTxInfo(info: TxInfo): Boolean = shouldHideTxDescription(info.description, WalletApp.hideZeroOutputs)
 
@@ -654,6 +658,13 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
       case Some(fromWallet) => doBoostRBF(fromWallet, info)
     }
 
+    def sendAgain(info: TxInfo): Unit = for (fromWallet <- LNParams.chainWallets findByPubKey info.pubKey) {
+      runFutureProcessOnUI(notifyAndBroadcastDetailed(fromWallet, info.tx), onFail) { result =>
+        // A result of a new check is told later
+        if (!result.isAccepted) onFail(me getString error_btc_broadcast_fail)
+      }
+    }
+
     def doBoostRBF(fromWallet: ElectrumEclairWallet, info: TxInfo): Unit = {
       val currentFee = WalletApp.denom.parsedWithSign(info.feeSat.toMilliSatoshi, cardOut, cardIn)
       val body = getLayoutInflater.inflate(R.layout.frag_input_rbf, null).asInstanceOf[ScrollView]
@@ -938,6 +949,7 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
           if (info.description.cpfpOf.isEmpty && info.description.rbf.isEmpty) addFlowChip(extraInfo, getString(popup_prior_chain_balance) format balanceSnapshot, R.drawable.border_gray)
           if (!info.isIncoming || isRbfCancel || info.description.cpfpOf.isDefined) addFlowChip(extraInfo, getString(popup_chain_fee) format fee, R.drawable.border_gray)
 
+          if (sentTxStatus(info) contains SentTx.NOT_SEEN) addFlowChip(extraInfo, getString(tx_send_again), R.drawable.border_yellow, _ => self sendAgain info)
           if (isFromSigningWallet && canCPFP) addFlowChip(extraInfo, getString(dialog_boost), R.drawable.border_yellow, _ => self boostCPFP info)
           if (isFromSigningWallet && canRBF) addFlowChip(extraInfo, getString(dialog_cancel), R.drawable.border_yellow, _ => self cancelRBF info)
           if (isFromSigningWallet && canRBF) addFlowChip(extraInfo, getString(dialog_boost), R.drawable.border_yellow, _ => self boostRBF info)
@@ -1052,14 +1064,26 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
     def txStatusIcon(info: TxInfo): Int = {
       if (info.isConfirmed) R.drawable.baseline_done_24
       else if (info.isDoubleSpent) R.drawable.baseline_block_24
+      else if (info.depth < 1 && sentTxStatus(info).contains(SentTx.NOT_SEEN)) R.drawable.baseline_feedback_24
       else R.drawable.baseline_hourglass_empty_24
     }
+
+    // It is only known for txs which are sent from here and are not in a block yet
+    def sentTxStatus(info: TxInfo): Option[Int] = for {
+      wallet <- LNParams.chainWallets.findByPubKey(info.pubKey)
+      sent <- wallet.info.sentTxs.find(_.tx.txid == info.txid)
+    } yield sent.status
 
     def setTxMeta(info: TxInfo): Unit = {
       if (info.isDoubleSpent) meta setText getString(tx_state_double_spent).html
       else if (info.isConfirmed) meta setText WalletApp.app.when(info.date, WalletApp.app.dateFormat).html
       else if (info.depth > 0) meta setText getString(tx_state_confs).format(info.depth, LNParams.minDepthBlocks).html
-      else meta setText pctCollected.head
+      else sentTxStatus(info) match {
+        case Some(SentTx.CHECKING) => meta setText tx_state_checking
+        case Some(SentTx.NOT_SEEN) => meta setText tx_state_not_seen
+        case Some(SentTx.SEEN) => meta setText tx_state_seen
+        case _ => meta setText pctCollected.head
+      }
     }
 
     // LN helpers
@@ -1304,6 +1328,11 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
       ChannelMaster.next(ChannelMaster.statusUpdateStream)
       ChannelMaster.next(ChannelMaster.txDbStream)
     }
+
+    override def onTransactionNotSeen(event: TransactionNotSeen): Unit = UITask {
+      val reason = event.reason.map(text => "\n\n" + getString(tx_not_seen_reason).format(text)).getOrElse(new String)
+      showPlainBackendMessage(getString(tx_not_seen_explain).format(event.tx.txid.toHex) + reason)
+    }.run
   }
 
   private val fiatRatesListener = new FiatRatesListener {
@@ -1848,6 +1877,16 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
     mkCheckForm(ok = _.dismiss, no = none, bld = builder, okRes = dialog_ok, noRes = dialog_cancel)
   }
 
+  // An earlier payment may still be confirmed, and it does not spend the same coins, so a recipient could be paid twice
+  private def warnIfPaidAlready(scripts: Set[ByteVector])(proceed: => Unit): Unit =
+    HubActivity.unseenPaymentsTo(scripts, LNParams.chainWallets.wallets.flatMap(_.info.sentTxs)) match {
+      case Nil => proceed
+      case unseen =>
+        val message = getString(dialog_send_btc_paid_unseen).format(unseen.map(_.tx.txid.toHex) mkString "\n")
+        val builder = new AlertDialog.Builder(me).setMessage(message)
+        mkCheckForm(warning => runAnd(warning.dismiss)(proceed), none, builder, dialog_send_btc_pay_again, dialog_cancel)
+    }
+
   private def renderBroadcastDecision(decision: OnChainSendRecoveryCoordinator.BroadcastDecision,
                                       sendView: ChainSendView,
                                       alert: AlertDialog): Boolean = {
@@ -1885,9 +1924,13 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
 
         false
 
-      case blocked: OnChainSendRecoveryCoordinator.BroadcastUnknownPending =>
-        val detail = getString(dialog_send_btc_pending_unknown_detail).format(blocked.pending.txid)
+      case unknown: OnChainSendRecoveryCoordinator.BroadcastUnknown =>
+        val detail = getString(dialog_send_btc_pending_unknown_detail).format(unknown.txid)
         showPlainBackendMessage(s"${getString(dialog_send_btc_pending_unknown)}\n\n$detail")
+        false
+
+      case OnChainSendRecoveryCoordinator.BroadcastNotSent =>
+        showPlainBackendMessage(getString(error_btc_broadcast_fail))
         false
 
       case storeFailure: OnChainSendRecoveryCoordinator.BroadcastStoreFailure =>
@@ -1923,7 +1966,7 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
 
     sendView.onReviewInvalidated = () => invalidateHardwareReviewSession()
 
-    def attempt(alert: AlertDialog): Unit = {
+    def attempt(alert: AlertDialog): Unit = warnIfPaidAlready(Set(chainPubKeyScript)) {
       val identity = makeCandidateIdentity(fromWallet, mode = "single-send")
       recoveryCoordinator.gateNewAttempt(identity) match {
         case blocked: OnChainSendRecoveryCoordinator.GateBlockedByPendingUnknown =>
@@ -2044,30 +2087,9 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
     lazy val process: Transaction => Unit = signedTx => {
       val transactionLabel = sendView.manager.resultExtraInput orElse uri.label orElse uri.message
       WalletApp.txDescriptions(signedTx.txid) = PlainTxDescription(uri.address :: Nil, transactionLabel)
-      val identity = makeCandidateIdentity(fromWallet, mode = "single-send")
-      val reservation = recoveryCoordinator.reserveBroadcastBoundary(identity, signedTx.txid.toString)
       AsyncBroadcastDispatcher.start(
-        reservation = reservation,
         sendFuture = notifyAndBroadcastDetailed(fromWallet, signedTx),
-        toDecision = result => recoveryCoordinator.handleBroadcastResult(identity, signedTx.txid.toString, result),
-        onBlocked = {
-          case OnChainSendRecoveryCoordinator.ReservationBlocked(blocked: OnChainSendRecoveryCoordinator.GateBlockedByPendingUnknown) =>
-            UITask {
-              sendView.chainConfirmView.chainButtonsView.chainNextButton.setEnabled(false)
-              showPendingUnknownGate(identity, blocked.pending)
-            }.run
-          case OnChainSendRecoveryCoordinator.ReservationBlocked(storeFailure: OnChainSendRecoveryCoordinator.GateBlockedByStoreFailure) =>
-            UITask {
-              sendView.chainConfirmView.chainButtonsView.chainNextButton.setEnabled(false)
-              showPlainBackendMessage(getString(dialog_send_btc_store_warning).format(storeFailure.reason))
-            }.run
-          case OnChainSendRecoveryCoordinator.ReservationBlocked(_) =>
-            UITask {
-              sendView.chainConfirmView.chainButtonsView.chainNextButton.setEnabled(false)
-              showPlainBackendMessage(getString(dialog_send_btc_pending_unknown))
-            }.run
-          case _ =>
-        },
+        toDecision = result => recoveryCoordinator.handleBroadcastResult(signedTx.txid.toString, result),
         // The outcome is shown even if the user tapped Edit or Cancel while the broadcast ran:
         // an accepted payment must close the dialog so the same draft cannot be sent again
         onDecision = decision => UITask {
@@ -2146,7 +2168,7 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
 
     sendView.onReviewInvalidated = () => invalidateHardwareReviewSession()
 
-    def attempt(alert: AlertDialog): Unit = {
+    def attempt(alert: AlertDialog): Unit = warnIfPaidAlready(scriptToAmount.keySet) {
       val identity = makeCandidateIdentity(fromWallet, mode = "batch-send")
       recoveryCoordinator.gateNewAttempt(identity) match {
         case blocked: OnChainSendRecoveryCoordinator.GateBlockedByPendingUnknown =>
@@ -2252,30 +2274,9 @@ class HubActivity extends NfcReaderActivity with ChanErrorHandlerActivity with E
 
     lazy val process: Transaction => Unit = signedTx => {
       WalletApp.txDescriptions(signedTx.txid) = PlainTxDescription(addressToAmount.values.firstItems.toList)
-      val identity = makeCandidateIdentity(fromWallet, mode = "batch-send")
-      val reservation = recoveryCoordinator.reserveBroadcastBoundary(identity, signedTx.txid.toString)
       AsyncBroadcastDispatcher.start(
-        reservation = reservation,
         sendFuture = notifyAndBroadcastDetailed(fromWallet, signedTx),
-        toDecision = result => recoveryCoordinator.handleBroadcastResult(identity, signedTx.txid.toString, result),
-        onBlocked = {
-          case OnChainSendRecoveryCoordinator.ReservationBlocked(blocked: OnChainSendRecoveryCoordinator.GateBlockedByPendingUnknown) =>
-            UITask {
-              sendView.chainConfirmView.chainButtonsView.chainNextButton.setEnabled(false)
-              showPendingUnknownGate(identity, blocked.pending)
-            }.run
-          case OnChainSendRecoveryCoordinator.ReservationBlocked(storeFailure: OnChainSendRecoveryCoordinator.GateBlockedByStoreFailure) =>
-            UITask {
-              sendView.chainConfirmView.chainButtonsView.chainNextButton.setEnabled(false)
-              showPlainBackendMessage(getString(dialog_send_btc_store_warning).format(storeFailure.reason))
-            }.run
-          case OnChainSendRecoveryCoordinator.ReservationBlocked(_) =>
-            UITask {
-              sendView.chainConfirmView.chainButtonsView.chainNextButton.setEnabled(false)
-              showPlainBackendMessage(getString(dialog_send_btc_pending_unknown))
-            }.run
-          case _ =>
-        },
+        toDecision = result => recoveryCoordinator.handleBroadcastResult(signedTx.txid.toString, result),
         // The outcome is shown even if the user tapped Edit or Cancel while the broadcast ran:
         // an accepted payment must close the dialog so the same draft cannot be sent again
         onDecision = decision => UITask {

@@ -4,8 +4,9 @@ import akka.actor.{Actor, ActorRef, ActorSystem, Props, Terminated}
 import fr.acinq.bitcoin.DeterministicWallet.{derivePublicKey, generate}
 import fr.acinq.bitcoin._
 import fr.acinq.eclair.blockchain.EclairWallet
-import fr.acinq.eclair.blockchain.bitcoind.rpc.{JsonRPCRequest, JsonRPCResponse}
+import fr.acinq.eclair.blockchain.bitcoind.rpc.{Error, JsonRPCRequest, JsonRPCResponse}
 import fr.acinq.eclair.blockchain.electrum.ElectrumClient._
+import fr.acinq.eclair.blockchain.electrum.ElectrumClientPool.{Connection, Connections, ElectrumServerAddress, GetConnections}
 import fr.acinq.eclair.blockchain.electrum.ElectrumWallet.{FORGED_TX, TransactionReceived}
 import fr.acinq.eclair.blockchain.electrum._
 import fr.acinq.eclair.blockchain.electrum.db.sqlite.SqliteWalletDb.persistentDataCodec
@@ -16,6 +17,7 @@ import org.junit.Assert.{assertEquals, assertFalse, assertTrue}
 import org.junit.Test
 import scodec.bits.ByteVector
 
+import java.net.InetSocketAddress
 import java.util.concurrent.{LinkedBlockingQueue, TimeUnit}
 import scala.concurrent.duration._
 import scala.concurrent.{Await, Future}
@@ -76,13 +78,15 @@ class ForgedTxSpec {
     }
   }
 
+  val noSuchTx: Error = Error(code = 1, "No such mempool or blockchain transaction")
+
   // Its answers are JSON of Electrum protocol which is read by an app itself, so all checks which an app does there are done here too
   class Server(var listing: Listing) extends Actor {
     var subscriptions: Map[ByteVector32, ActorRef] = Map.empty
 
     def result(request: JsonRPCRequest): JValue = (request.method, request.params.map(_.toString)) match {
       case ("blockchain.scripthash.subscribe", Seq(scriptHash)) => listing.status(ByteVector32 fromValidHex scriptHash).map(JString.apply).getOrElse(JNull)
-      case ("blockchain.transaction.get", Seq(txid)) => JString(listing.txs.collectFirst { case (tx, _) if tx.txid.toHex == txid => tx }.get.toString)
+      case ("blockchain.transaction.get", Seq(txid)) => listing.txs.collectFirst { case (tx, _) if tx.txid.toHex == txid => JString(tx.toString) }.getOrElse(JNothing)
       case ("blockchain.transaction.get_merkle", Seq(_, height)) => JObject("merkle" -> JArray(Nil), "block_height" -> JInt(height.toInt), "pos" -> JInt(0))
       case ("blockchain.scripthash.get_history", Seq(scriptHash)) =>
         val items = for ((tx, height) <- listing.history(ByteVector32 fromValidHex scriptHash)) yield JObject("tx_hash" -> JString(tx.txid.toHex), "height" -> JInt(height))
@@ -92,7 +96,10 @@ class ForgedTxSpec {
         JString(Transaction.read(hex).txid.toHex)
     }
 
-    def respond(request: Request): Response = parseJsonResponse(request, JsonRPCResponse(result(makeRequest(request, "0")), None, "0"))
+    def respond(request: Request): Response = result(makeRequest(request, "0")) match {
+      case JNothing => parseJsonResponse(request, JsonRPCResponse(JNull, Some(noSuchTx), "0"))
+      case value => parseJsonResponse(request, JsonRPCResponse(value, None, "0"))
+    }
 
     def receive: Receive = {
       case request: ScriptHashSubscription =>
@@ -111,7 +118,7 @@ class ForgedTxSpec {
     }
   }
 
-  // Goes to a next server once a wallet disconnects from a current one
+  // Goes to a next server once a wallet disconnects from a current one. A wallet knows about one server only, so it has nobody else to ask about its tx
   class Pool(listings: List[Listing]) extends Actor {
     var wallets: Set[ActorRef] = Set.empty
 
@@ -121,6 +128,7 @@ class ForgedTxSpec {
       {
         case AddStatusListener(wallet) => wallets += wallet
         case request: Request => server forward request
+        case GetConnections(ctx) => sender ! Connections(Some(Connection(server, serverAddress)), Nil, Set(serverAddress), ctx)
         case Terminated(_) =>
           context become connected(left.tail)
           for (wallet <- wallets; message <- Seq(ElectrumDisconnected, chain)) wallet ! message
@@ -130,6 +138,9 @@ class ForgedTxSpec {
 
     def receive: Receive = connected(listings)
   }
+
+  val serverAddress: ElectrumServerAddress = ElectrumServerAddress(InetSocketAddress.createUnresolved("test.invalid", 50001), SSL.DECIDE)
+  val fastCheck: BroadcastCheck.Timing = BroadcastCheck.Timing(lookups = Seq(50.millis, 300.millis), answer = 500.millis, lastAnswer = 200.millis)
 
   val disconnected = new LinkedBlockingQueue[Listing]
   val broadcasted = new LinkedBlockingQueue[Transaction]
@@ -161,13 +172,15 @@ class ForgedTxSpec {
   // A wallet as an app has it, it is not connected yet
   def withStoredWallet(stored: PersistentData, listings: Listing*)(test: ElectrumEclairWallet => Unit): Unit = {
     val system = ActorSystem("forged-tx-test")
+    // There may be something left from a previous wallet
+    for (events <- Seq(received, broadcasted, disconnected)) events.clear()
 
     try {
       system.eventStream.subscribe(system.actorOf(Props(new Actor { def receive: Receive = { case event: TransactionReceived => received put event } })), classOf[TransactionReceived])
       val chainSync = system.actorOf(Props(new Actor { def receive: Receive = { case _ => () } }))
       val pool = system.actorOf(Props(new Pool(listings.toList)))
 
-      val walletRef = system.actorOf(Props(new ElectrumWallet(pool, chainSync, params, ewt)))
+      val walletRef = system.actorOf(Props(new ElectrumWallet(pool, chainSync, params, ewt) { override def checkTiming: BroadcastCheck.Timing = fastCheck }))
       val info = CompleteChainWalletInfo(SigningWallet(EclairWallet.BIP84, isRemovable = false), ByteVector.empty, Satoshi(0L), label = "test", isCoinControlOn = false)
       walletRef ! persistentDataCodec.encode(stored).require.toByteVector
       test(ElectrumEclairWallet(walletRef, ewt, info))
@@ -204,12 +217,16 @@ class ForgedTxSpec {
     event.sent > event.received + event.feeOpt.get && signalsRBF && check.depth < 1 && !check.isDoubleSpent
   }
 
-  // A wallet does not have a forged tx, does not count its coins as spent, and does not sign anything instead of it
-  def assertRejected(wallet: ElectrumEclairWallet, forged: Transaction): Unit = {
+  // A wallet does not have a forged tx, does not take it as one which spends its coins, and does not sign anything instead of it
+  def assertRejected(wallet: ElectrumEclairWallet, forged: Transaction, sent: Option[Transaction] = None): Unit = {
     val data = await(wallet.getData).data
     assertEquals(Map(fundingTx.txid -> fundingTx), data.transactions)
-    assertEquals(Satoshi(200000L), data.balance)
-    assertTrue(received.isEmpty)
+    assertEquals(Satoshi(200000L), data.unExcludedUtxos.map(utxo => Satoshi(utxo.item.value)).sum)
+    // What a user has sent is kept, and its coins are not used for anything else until this tx is seen
+    assertEquals(sent.toList, data.sentTxs.map(_.tx))
+    assertEquals(if (sent.isEmpty) Satoshi(200000L) else Satoshi(0L), data.balance)
+    // Only a tx of a user is shown
+    assertTrue(received.toArray(Array.empty[TransactionReceived]).forall(event => sent contains event.tx))
 
     assertTrue(await(wallet doubleSpent forged).isDoubleSpent)
     assertEquals(Left(FORGED_TX), await(wallet.makeRBFBump(forged, bumpedRate)).result)
@@ -250,6 +267,15 @@ class ForgedTxSpec {
     assertEquals(Satoshi(150000L), paidTo(recipient, bumped))
   }
 
+  // A server did not give a tx to anyone, so a user sends the very same tx through a next server
+  def sendAgain(wallet: ElectrumEclairWallet, tx: Transaction): Unit = {
+    val deadline = System.currentTimeMillis + 10000L
+    while (!await(wallet.getData).data.sentTxs.exists(_.status == SentTx.NOT_SEEN) && System.currentTimeMillis < deadline) Thread sleep 20L
+    received.clear()
+    assertTrue(await(wallet broadcast tx))
+    assertEquals(tx, broadcasted.poll(10, TimeUnit.SECONDS))
+  }
+
   // Part of a balance and all of it are boosted in different ways. A server may also say that its tx is confirmed already
   @Test
   def forgedTxIsRejected: Unit = for (amount <- Seq(150000L, 200000L); height <- Seq(0, 1)) {
@@ -257,12 +283,12 @@ class ForgedTxSpec {
       val sent = send(wallet, Satoshi(amount))
       val caught = disconnected.poll(10, TimeUnit.SECONDS)
       assertEquals(height, caught.height)
-      assertRejected(wallet, replaceRecipient(sent))
+      assertRejected(wallet, replaceRecipient(sent), Some(sent))
 
-      // Coins can be sent through a next server, and a real tx is boosted as before
-      val sentAgain = send(wallet, Satoshi(amount))
+      // A real tx can be sent through a next server, and is boosted as before
+      sendAgain(wallet, sent)
       val event = nextReceived
-      assertEquals(sentAgain, event.tx)
+      assertEquals(sent, event.tx)
       assertTrue(canBeBoosted(wallet, event))
 
       val bumped = boost(wallet, event.tx)

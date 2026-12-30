@@ -57,6 +57,7 @@
         "version": "1.4.2"
     },
     "btce.iiiiiii.biz": {
+        "group": "shared-1",
         "pruning": "-",
         "s": "50002",
         "t": "50001",
@@ -75,6 +76,7 @@
         "version": "1.4"
     },
     "eai.coincited.net": {
+        "group": "shared-1",
         "pruning": "-",
         "s": "50002",
         "t": "50001",
@@ -143,6 +145,7 @@
         "version": "1.4.5"
     },
     "guichet.centure.cc": {
+        "group": "shared-1",
         "pruning": "-",
         "s": "50002",
         "t": "50001",
@@ -154,6 +157,7 @@
         "version": "1.4.2"
     },
     "kareoke.qoppa.org": {
+        "group": "shared-1",
         "pruning": "-",
         "s": "50002",
         "t": "50001",

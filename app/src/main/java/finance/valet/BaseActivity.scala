@@ -210,7 +210,7 @@ object BaseActivity {
   }
 
   def totalBalance: MilliSatoshi = {
-    val chainBalances = LNParams.chainWallets.wallets.map(_.info.lastBalance)
+    val chainBalances = LNParams.chainWallets.wallets.map(_.info.balanceWithChange)
     Channel.totalBalance(LNParams.cm.all.values) + chainBalances.sum
   }
 }
@@ -1267,10 +1267,10 @@ abstract class ChainWalletCards(host: BaseActivity) { self =>
     }
 
     def updateView(wallet: ElectrumEclairWallet): Unit = {
-      chainBalance.setText(WalletApp.denom.parsedWithSign(wallet.info.lastBalance.toMilliSatoshi, cardIn, btcCardZero).html)
-      chainBalanceFiat.setText(WalletApp currentMsatInFiatHuman wallet.info.lastBalance.toMilliSatoshi)
+      chainBalance.setText(WalletApp.denom.parsedWithSign(wallet.info.balanceWithChange.toMilliSatoshi, cardIn, btcCardZero).html)
+      chainBalanceFiat.setText(WalletApp currentMsatInFiatHuman wallet.info.balanceWithChange.toMilliSatoshi)
 
-      val chainBalanceVisible = wallet.info.lastBalance > 0L.sat
+      val chainBalanceVisible = wallet.info.balanceWithChange > 0L.sat
       val plusTipVisible = (wallet.isBuiltIn || !wallet.isSigning) && !chainBalanceVisible
       val menuTipVisible = !(wallet.isBuiltIn || !wallet.isSigning) && !chainBalanceVisible
 

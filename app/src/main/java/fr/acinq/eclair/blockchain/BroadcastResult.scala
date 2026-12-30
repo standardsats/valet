@@ -15,7 +15,11 @@ sealed trait BroadcastResult {
 }
 
 object BroadcastResult {
+  // A server has taken a tx or a wallet keeps it to send it again: see SentTx for whether a network has it
   case object Sent extends BroadcastResult { override val isAccepted: Boolean = true }
+
+  // Nobody has got this tx and it is not going to be sent later, so it is safe to try again
+  case object NotSent extends BroadcastResult { override val isAccepted: Boolean = false }
 
   case class ExplicitRejected(rawReason: String,
                               redactedReason: String,
@@ -51,6 +55,9 @@ object BroadcastResult {
     longHex.replaceAllIn(reason, "<hex>")
   }
 
+  // What a server says is shown to a user, so it is made short and without anything which looks like a key or a tx
+  def shownReason(error: Error): String = redact(bounded(error.message))
+
   private def parseRequiredTotalFeeSat(fullReason: String): Option[Long] = {
     minRelayClause.findFirstMatchIn(fullReason).flatMap { m =>
       val paidSat = BigInt(m.group(1))
@@ -74,6 +81,8 @@ object BroadcastResult {
     val lower = raw.toLowerCase
     val knownValidationCode = knownValidationCodes.contains(error.code)
     val knownValidationText = lower.contains(minRelayTag) ||
+      lower.contains("rejected by network rules") ||
+      lower.contains("bad-txns-") ||
       lower.contains("txn-mempool-conflict") ||
       lower.contains("non-mandatory-script-verify-flag") ||
       lower.contains("insufficient fee") ||

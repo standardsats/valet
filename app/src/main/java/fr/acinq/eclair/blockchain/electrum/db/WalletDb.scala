@@ -3,7 +3,7 @@ package fr.acinq.eclair.blockchain.electrum.db
 import fr.acinq.bitcoin.Crypto.PublicKey
 import fr.acinq.bitcoin.DeterministicWallet.ExtendedPublicKey
 import fr.acinq.bitcoin.{BlockHeader, ByteVector32, Satoshi}
-import fr.acinq.eclair.blockchain.electrum.PersistentData
+import fr.acinq.eclair.blockchain.electrum.{PersistentData, SentTx}
 import scodec.bits.ByteVector
 
 
@@ -28,7 +28,12 @@ case class SigningWallet(walletType: String, isRemovable: Boolean) extends Chain
 
 case class WatchingWallet(walletType: String, masterFingerprint: Option[Long], xPub: ExtendedPublicKey, isRemovable: Boolean) extends ChainWalletInfo
 
-case class CompleteChainWalletInfo(core: ChainWalletInfo, data: ByteVector, lastBalance: Satoshi, label: String, isCoinControlOn: Boolean)
+// Last balance is what can be spent right now. Change of txs which are not seen by a network yet can not, but it belongs to a user all the same
+case class CompleteChainWalletInfo(core: ChainWalletInfo, data: ByteVector, lastBalance: Satoshi, label: String, isCoinControlOn: Boolean,
+                                   waitingChange: Satoshi = Satoshi(0L), sentTxs: List[SentTx] = Nil) {
+
+  def balanceWithChange: Satoshi = lastBalance + waitingChange
+}
 
 trait WalletDb {
   def remove(pub: PublicKey): Unit

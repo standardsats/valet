@@ -69,6 +69,8 @@ object BroadcastApprovalChange {
   }
 }
 
+// These were stored by an older version when it did not know if a tx was sent, and there is only a txid here, so a tx can not be sent again or looked for.
+// Now a wallet stores each tx before it is sent and reserves its coins (see SentTx), so a new payment does not have to wait
 object PendingBroadcastState {
   sealed trait Value { def persisted: String }
   case object Reserved extends Value { override val persisted: String = "reserved" }
@@ -107,10 +109,6 @@ object OnChainSendRecoveryCoordinator {
   case class GateBlockedByPendingUnknown(pending: PendingUnknownBroadcast) extends GateDecision
   case class GateBlockedByStoreFailure(reason: String) extends GateDecision
 
-  sealed trait ReservationDecision
-  case object ReservationAccepted extends ReservationDecision
-  case class ReservationBlocked(gate: GateDecision) extends ReservationDecision
-
   sealed trait ReviewDecision
   case object ReviewNotRequired extends ReviewDecision
   case class ReviewRequired(requiresNewSignature: Boolean, changedFields: Set[String]) extends ReviewDecision
@@ -122,7 +120,8 @@ object OnChainSendRecoveryCoordinator {
                                requiredTotalFeeSat: Option[Long],
                                requiredFeeUnit: Option[String],
                                isMinRelayFee: Boolean) extends BroadcastDecision
-  case class BroadcastUnknownPending(pending: PendingUnknownBroadcast) extends BroadcastDecision
+  case class BroadcastUnknown(txid: String) extends BroadcastDecision
+  case object BroadcastNotSent extends BroadcastDecision
   case class BroadcastStoreFailure(reason: String) extends BroadcastDecision
 }
 
@@ -135,10 +134,8 @@ private object PendingUnknownStoreLocks {
   }
 }
 
-class OnChainSendRecoveryCoordinator(store: PendingUnknownStore,
-                                     nowMs: () => Long = () => System.currentTimeMillis) {
+class OnChainSendRecoveryCoordinator(store: PendingUnknownStore) {
   import OnChainSendRecoveryCoordinator._
-  import PendingBroadcastState._
   import fr.acinq.eclair.blockchain.BroadcastResult
 
   private def withStoreLock[A](thunk: => A): A = PendingUnknownStoreLocks.withLock(store)(thunk)
@@ -146,18 +143,13 @@ class OnChainSendRecoveryCoordinator(store: PendingUnknownStore,
   private def sameWalletNetwork(a: BroadcastCandidateIdentity, b: BroadcastCandidateIdentity): Boolean =
     a.backendId == b.backendId && a.networkId == b.networkId
 
-  private def sameWalletNetworkTxid(entry: PendingUnknownBroadcast,
-                                    identity: BroadcastCandidateIdentity,
-                                    txid: String): Boolean =
-    sameWalletNetwork(entry.identity, identity) && entry.txid == txid
-
   private def persist(entries: Vector[PendingUnknownBroadcast], failure: String): Either[String, Unit] =
     if (store.saveAll(entries)) Right(()) else Left(failure)
 
   private def readEntries(failurePrefix: String): Either[String, Vector[PendingUnknownBroadcast]] =
     store.loadAll.left.map(reason => s"$failurePrefix: $reason")
 
-  // Storage is read on every attempt, so a passing failure clears by itself. A failed save leaves the Reserved entry on disk, which keeps blocking.
+  // Storage is read on every attempt, so a passing failure clears by itself
 
   def gateNewAttempt(identity: BroadcastCandidateIdentity): GateDecision = {
     withStoreLock {
@@ -168,27 +160,6 @@ class OnChainSendRecoveryCoordinator(store: PendingUnknownStore,
             case Some(pending) => GateBlockedByPendingUnknown(pending)
             case None => GateAllowed
           }
-      }
-    }
-  }
-
-  def reserveBroadcastBoundary(identity: BroadcastCandidateIdentity,
-                               txid: String): ReservationDecision = {
-    withStoreLock {
-      gateNewAttempt(identity) match {
-        case GateAllowed =>
-          readEntries("failed to load pending unknown state") match {
-            case Left(reason) => ReservationBlocked(GateBlockedByStoreFailure(reason))
-            case Right(entries) =>
-              val pending = PendingUnknownBroadcast(identity, txid, detail = None, recordedAtMs = nowMs(), state = Reserved)
-              val existing = entries.filterNot(p => sameWalletNetworkTxid(p, identity, txid))
-              persist(existing :+ pending, s"failed to reserve pending unknown for ${identity.backendId}/${identity.networkId}/$txid") match {
-                case Right(_) => ReservationAccepted
-                case Left(reason) => ReservationBlocked(GateBlockedByStoreFailure(reason))
-              }
-          }
-
-        case blocked => ReservationBlocked(blocked)
       }
     }
   }
@@ -211,31 +182,12 @@ class OnChainSendRecoveryCoordinator(store: PendingUnknownStore,
     else ReviewNotRequired
   }
 
-  def handleBroadcastResult(identity: BroadcastCandidateIdentity,
-                            txid: String,
-                            result: BroadcastResult): BroadcastDecision = result match {
-    case BroadcastResult.Sent =>
-      withStoreLock {
-        readEntries("failed to load pending unknown state") match {
-          case Left(reason) => BroadcastAcceptedWithWarning(reason)
-          case Right(entries) =>
-            val kept = entries.filterNot(pending => sameWalletNetworkTxid(pending, identity, txid))
-            persist(kept, s"failed to persist sent state for ${identity.backendId}/${identity.networkId}/$txid") match {
-              case Right(_) => BroadcastAccepted
-              case Left(reason) => BroadcastAcceptedWithWarning(reason)
-            }
-        }
-      }
+  def handleBroadcastResult(txid: String, result: BroadcastResult): BroadcastDecision = result match {
+    case BroadcastResult.Sent => BroadcastAccepted
+
+    case BroadcastResult.NotSent => BroadcastNotSent
 
     case rejected: BroadcastResult.ExplicitRejected =>
-      withStoreLock {
-        readEntries("failed to load pending unknown state") match {
-          case Right(entries) =>
-            val kept = entries.filterNot(pending => sameWalletNetworkTxid(pending, identity, txid))
-            persist(kept, s"failed to clear rejected state for ${identity.backendId}/${identity.networkId}/$txid")
-          case Left(_) =>
-        }
-      }
       BroadcastRejected(
         rawReason = rejected.redactedReason,
         requiredTotalFeeSat = rejected.requiredTotalFeeSat,
@@ -243,19 +195,7 @@ class OnChainSendRecoveryCoordinator(store: PendingUnknownStore,
         isMinRelayFee = rejected.rejectionType.contains("min-relay-fee")
       )
 
-    case unknown: BroadcastResult.UnknownOutcome =>
-      withStoreLock {
-        readEntries("failed to load pending unknown state") match {
-          case Left(reason) => BroadcastStoreFailure(reason)
-          case Right(entries) =>
-            val pending = PendingUnknownBroadcast(identity, txid, unknown.detail, nowMs(), state = Unknown)
-            val existing = entries.filterNot(p => sameWalletNetworkTxid(p, identity, txid))
-            persist(existing :+ pending, s"failed to persist unknown state for ${identity.backendId}/${identity.networkId}/$txid") match {
-              case Right(_) => BroadcastUnknownPending(pending)
-              case Left(reason) => BroadcastStoreFailure(reason)
-            }
-        }
-      }
+    case _: BroadcastResult.UnknownOutcome => BroadcastUnknown(txid)
   }
 }
 
@@ -392,34 +332,29 @@ object AsyncBroadcastDispatcher {
   import OnChainSendRecoveryCoordinator._
   import fr.acinq.eclair.blockchain.BroadcastResult
 
-  def start(reservation: ReservationDecision,
-            sendFuture: => Future[BroadcastResult],
+  def start(sendFuture: => Future[BroadcastResult],
             toDecision: BroadcastResult => BroadcastDecision,
-            onBlocked: ReservationDecision => Unit,
             onDecision: BroadcastDecision => Unit)
-           (implicit ec: ExecutionContext): Unit = reservation match {
-    case ReservationAccepted =>
-      val started: Future[BroadcastResult] =
-        try sendFuture
+           (implicit ec: ExecutionContext): Unit = {
+    val started: Future[BroadcastResult] =
+      try sendFuture
+      catch {
+        case NonFatal(error) => Future.successful(BroadcastResult.fromThrowable(error))
+      }
+
+    started
+      .recover { case error => BroadcastResult.fromThrowable(error) }
+      .map { result =>
+        try toDecision(result)
         catch {
-          case NonFatal(error) => Future.successful(BroadcastResult.fromThrowable(error))
+          case NonFatal(error) =>
+            result match {
+              case BroadcastResult.Sent => BroadcastAcceptedWithWarning(s"failed to map sent broadcast result: ${error.getMessage}")
+              case _ => BroadcastStoreFailure(s"failed to map broadcast result: ${error.getMessage}")
+            }
         }
-
-      started
-        .recover { case error => BroadcastResult.fromThrowable(error) }
-        .map { result =>
-          try toDecision(result)
-          catch {
-            case NonFatal(error) =>
-              result match {
-                case BroadcastResult.Sent => BroadcastAcceptedWithWarning(s"failed to map sent broadcast result: ${error.getMessage}")
-                case _ => BroadcastStoreFailure(s"failed to map broadcast result: ${error.getMessage}")
-              }
-          }
-        }
-        .foreach(onDecision)
-
-    case blocked => onBlocked(blocked)
+      }
+      .foreach(onDecision)
   }
 
   def isAccepted(decision: BroadcastDecision): Boolean = decision match {
