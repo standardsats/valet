@@ -26,6 +26,7 @@ import fr.acinq.eclair.blockchain.electrum.ElectrumWatcher.{ChannelTxsNotSeen, C
 import fr.acinq.eclair.blockchain.electrum.db.HeaderDb
 import fr.acinq.eclair.channel.{BITCOIN_FUNDING_DEPTHOK, BITCOIN_PARENT_TX_CONFIRMED}
 import fr.acinq.eclair.transactions.Scripts
+import immortan.LNParams
 import scodec.bits.ByteVector
 
 import scala.annotation.tailrec
@@ -74,6 +75,8 @@ class ElectrumWatcher(client: ActorRef, chainSync: ActorRef, headerDb: HeaderDb)
       // A timelock may have ended while we were not connected, a tx which waited for that is published now and not on a next block
       val toPublish = block2tx.filterKeys(_ <= height)
       toPublish.values.flatten.foreach(publish)
+      // A chain may have changed while we were not connected
+      shallowProofs.foreach(self ! _)
       // Txs which are not seen yet are sent through this server too
       if (published.nonEmpty) planCheck
       context become running(height, tip, Set(), Map(), block2tx -- toPublish.keys)
@@ -96,6 +99,8 @@ class ElectrumWatcher(client: ActorRef, chainSync: ActorRef, headerDb: HeaderDb)
         }
         val toPublish = block2tx.filterKeys(_ <= newheight)
         toPublish.values.flatten.foreach(publish)
+        // Their blocks may be deep enough by now, or may not be in a chain anymore
+        shallowProofs.foreach(self ! _)
         if (published.nonEmpty) planCheck
         context become running(newheight, newtip, watches, scriptHashStatus, block2tx -- toPublish.keys)
       }
@@ -186,7 +191,10 @@ class ElectrumWatcher(client: ActorRef, chainSync: ActorRef, headerDb: HeaderDb)
             w
         }
 
-        val settled = settledTxids(tx, delayedTxs(watches, block2tx))
+        // A block which is not deep enough may be replaced, and a tx of a peer may never get to a block after that: our txs wait until then
+        val isDeep = confirmations >= LNParams.minDepthBlocks
+        shallowProofs = if (isDeep) shallowProofs - response else shallowProofs + response
+        val settled = if (isDeep) settledTxids(tx, delayedTxs(watches, block2tx)) else Set(tx.txid)
         published = published.filterNot(settled contains _.tx.txid)
         tellNotSeen
 
@@ -197,6 +205,9 @@ class ElectrumWatcher(client: ActorRef, chainSync: ActorRef, headerDb: HeaderDb)
       case Some(_) =>
         // The watch stays, its history and proof are asked for again on a next block
         log.warning(s"merkle proof for txid=$tx_hash does not match our header at height=$txheight")
+        // Our txs which have waited for this one are sent again
+        shallowProofs -= response
+        if (published.nonEmpty) planCheck
 
       case None =>
         // A header which is older than our recent chain does not come with chain updates, so its chunk is asked for (as wallet does)
@@ -265,6 +276,14 @@ class ElectrumWatcher(client: ActorRef, chainSync: ActorRef, headerDb: HeaderDb)
   private var checks: Map[ActorRef, RunningCheck] = Map.empty
   private var isCheckPlanned: Boolean = false
   private var notSeenTxids: Set[ByteVector32] = Set.empty
+  // Proofs of txs which are in a block that is not deep enough yet, these are checked again on each new block: a tx of a peer which takes an output that our tx takes may be among them
+  private var shallowProofs: Set[ElectrumClient.GetMerkleResponse] = Set.empty
+
+  // A tx of another one which takes the same output is in a block: there is no use to send these now, but that block may still be replaced
+  private def contestedTxids: Set[ByteVector32] = shallowProofs.flatMap {
+    case ElectrumClient.GetMerkleResponse(_, _, _, _, Some(rival: Transaction)) => settledTxids(rival, Nil) - rival.txid
+    case _ => Set.empty[ByteVector32]
+  }
 
   private def validatedHeight: Int = blockchainOpt.flatMap(_.bestchain.lastOption).map(_.height).getOrElse(0)
 
@@ -305,7 +324,8 @@ class ElectrumWatcher(client: ActorRef, chainSync: ActorRef, headerDb: HeaderDb)
 
   private def startChecks(height: Int): Unit = {
     published = published.map(sent => if (sent.since == 0) sent.copy(since = height) else sent)
-    val waiting = published.filterNot(sent => checks.values.exists(_.txids contains sent.tx.txid))
+    val contested = contestedTxids
+    val waiting = published.filterNot(sent => contested.contains(sent.tx.txid) || checks.values.exists(_.txids contains sent.tx.txid))
     val (again, first) = waiting.partition(_.isNotSeen)
 
     for ((txs, isNew) <- Seq(first -> true, again -> false) if txs.nonEmpty) {
@@ -329,7 +349,7 @@ class ElectrumWatcher(client: ActorRef, chainSync: ActorRef, headerDb: HeaderDb)
 
   // It is normal for a tx to get to others in a while, so there is no alarm until a block comes
   private def tellNotSeen: Unit = {
-    val txids = published.filter(sent => sent.isNotSeen && sent.since > 0 && validatedHeight > sent.since).map(_.tx.txid).toSet
+    val txids = published.filter(sent => sent.isNotSeen && sent.since > 0 && validatedHeight > sent.since).map(_.tx.txid).toSet -- contestedTxids
     if (txids != notSeenTxids) context.system.eventStream publish ChannelTxsNotSeen(txids)
     notSeenTxids = txids
   }

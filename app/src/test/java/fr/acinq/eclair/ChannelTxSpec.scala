@@ -8,8 +8,8 @@ import fr.acinq.eclair.TestElectrumNetwork._
 import fr.acinq.eclair.blockchain.electrum.ElectrumClientPool._
 import fr.acinq.eclair.blockchain.electrum.ElectrumWatcher.ChannelTxsNotSeen
 import fr.acinq.eclair.blockchain.electrum._
-import fr.acinq.eclair.blockchain.{PublishAsap, WatchSpent}
-import fr.acinq.eclair.channel.BITCOIN_OUTPUT_SPENT
+import fr.acinq.eclair.blockchain.{PublishAsap, WatchConfirmed, WatchSpent}
+import fr.acinq.eclair.channel.{BITCOIN_OUTPUT_SPENT, BITCOIN_TX_CONFIRMED}
 import immortan.{ClearnetConnectionProvider, LNParams}
 import org.junit.Assert._
 import org.junit.Test
@@ -39,6 +39,9 @@ class ChannelTxSpec {
   val genesis: BlockHeader = Block.RegtestGenesisBlock.header
   val headers: Vector[BlockHeader] = Vector(commitTx.hash, ByteVector32.Zeroes, rival.hash, ByteVector32.Zeroes, ByteVector32.Zeroes).scanLeft(genesis)(base.mine).tail
 
+  // Other blocks come after height 2, so a block which has a tx of a peer is not in a chain anymore
+  val fork: Vector[BlockHeader] = Vector.fill(4)(ByteVector32.One).scanLeft(headers(1))(base.mine).tail
+
   val fast: BroadcastCheck.Timing = BroadcastCheck.Timing(lookups = Seq(50.millis, 200.millis, 400.millis), answer = 800.millis, lastAnswer = 250.millis)
 
   LNParams.connectionProvider = new ClearnetConnectionProvider
@@ -62,7 +65,19 @@ class ChannelTxSpec {
     def connected: Vector[TestElectrumNetwork#Server] = { val addresses = connections.all.map(_.server); servers.filter(server => addresses contains server.address) }
     // A chain of validated headers has come from chain sync
     def blocks(height: Int): Unit = system.eventStream.publish(Blockchain.addHeaders(Blockchain.fromGenesisBlock(regtestHash, genesis), 1, headers take height))
+    def chain(chainHeaders: Vector[BlockHeader]): Unit = system.eventStream.publish(Blockchain.addHeaders(Blockchain.fromGenesisBlock(regtestHash, genesis), 1, chainHeaders))
     def publish(txs: Transaction*): Unit = txs.map(PublishAsap).foreach(watcher ! _)
+
+    // An output which our tx takes is watched, and so is a confirmation of a tx of a peer which takes it
+    // A watcher tells that a tx is confirmed in the same step in which it checks a proof of that tx, so a proof is known to it once this is over
+    class Proof(seen: LinkedBlockingQueue[Any]) { def await: Unit = assertNotNull("a proof of a tx is checked", seen.poll(20L, TimeUnit.SECONDS)) }
+    def proofOf(tx: Transaction): Proof = {
+      val seen = new LinkedBlockingQueue[Any]
+      val probe = system.actorOf(Props(new Actor { def receive: Receive = { case message => seen put message } }))
+      watcher ! WatchSpent(channel, commitTx, 0, BITCOIN_OUTPUT_SPENT)
+      watcher ! WatchConfirmed(probe, tx, BITCOIN_TX_CONFIRMED(tx), minDepth = 1L)
+      new Proof(seen)
+    }
     def nextWarning: Set[ByteVector32] = Option(warnings.poll(20, TimeUnit.SECONDS)).map(_.txids).orNull
 
     def broadcasted(tx: Transaction): Int = servers.flatMap(_.broadcasted).count(_ == tx)
@@ -234,5 +249,61 @@ class ChannelTxSpec {
     assertTrue(asked.forall(_.broadcasted.isEmpty))
     assertEquals(4, app.servers.map(_.connections.size).sum)
     app.assertNotSentAgain(claim, height = 2)
+  }
+
+  // A block which has a tx of a peer may be replaced, and its tx may never get to a block after that
+  @Test
+  def delayedTxIsSentIfBlockWithRivalIsReplaced: Unit = withApp("a", "b", "c") { (app, network) =>
+    val tx = claim.copy(txIn = claim.txIn.map(_.copy(sequence = 0L)), lockTime = 5L)
+    val rivalProof = app.proofOf(rival)
+    app.publish(tx)
+    app.blocks(3)
+
+    network.update { network.mined += rival -> 3 }
+    rivalProof.await
+    app.assertNotSentAgain(tx, height = 4)
+    assertEquals(0, app.broadcasted(tx))
+
+    network.update { network.mined -= rival }
+    app.chain(headers.take(2) ++ fork.take(3))
+    eventually("a tx is sent")(app.connected.forall(_.broadcasted contains tx))
+  }
+
+  @Test
+  def delayedTxIsSentIfBlockWithRivalIsReplacedWhileNotConnected: Unit = withApp("a", "b", "c") { (app, network) =>
+    val tx = claim.copy(txIn = claim.txIn.map(_.copy(sequence = 0L)), lockTime = 5L)
+    val rivalProof = app.proofOf(rival)
+    app.publish(tx)
+    app.blocks(3)
+
+    network.update { network.mined += rival -> 3 }
+    rivalProof.await
+    app.assertNotSentAgain(tx, height = 4)
+
+    // A chain changes while a watcher has no connection, and no new block comes after it is connected again
+    val chain = headers.take(2) ++ fork.take(3)
+    network.update { network.mined -= rival }
+    app.watcher ! ElectrumClient.ElectrumDisconnected
+    app.chain(chain)
+    app.watcher ! ElectrumClient.HeaderSubscriptionResponse(chain.size, chain.last)
+    eventually("a tx is sent")(app.connected.forall(_.broadcasted contains tx))
+  }
+
+  @Test
+  def txIsSentAgainIfBlockWithRivalIsReplaced: Unit = withApp("a", "b", "c", "d") { (app, network) =>
+    app.servers.foreach(_.behaviour = Discards)
+    val rivalProof = app.proofOf(rival)
+    app.publish(claim)
+    eventually("a first check is over")(app.broadcasted(claim) == 4)
+    app.blocks(3)
+
+    network.update { network.mined += rival -> 3 }
+    rivalProof.await
+
+    network.update { network.mined -= rival }
+    val before = app.broadcasted(claim)
+    app.chain(headers.take(2) ++ fork.take(2))
+    app.chain(headers.take(2) ++ fork.take(3))
+    eventually("a tx is sent again")(app.broadcasted(claim) > before)
   }
 }
