@@ -368,6 +368,29 @@ object Helpers {
       }
     }
 
+    // Parts of incoming payments which a closed channel can still take with a preimage: each has an output which nobody has taken yet in a commit tx
+    // A part which is only in a state of a channel is not one of them: it may be trimmed, or a commit tx which gets to a chain may be another one and have no such HTLC
+    def collectibleIncomingHtlcs(closing: DATA_CLOSING): Set[UpdateAddHtlc] = {
+      def inOurCommit(lcp: LocalCommitPublished) = incomingHtlcOutputs(closing.commitments.localCommit).collect { case (add, outPoint) if !lcp.irrevocablySpent.contains(outPoint) => add }.toSet
+      def inTheirCommit(rcp: RemoteCommitPublished) = incomingHtlcOutputs(closing.commitments, rcp.commitTx).collect { case (add, outPoint) if !rcp.irrevocablySpent.contains(outPoint) => add }.toSet
+
+      val collectible = isClosingTypeAlreadyKnown(closing) match {
+        // Once one commit tx is confirmed the others will never be in a chain, and nothing can be taken from their outputs
+        case Some(local: LocalClose) => inOurCommit(local.localCommitPublished)
+        case Some(remote: RemoteClose) => inTheirCommit(remote.remoteCommitPublished)
+        case Some(_) => Set.empty[UpdateAddHtlc]
+
+        case None =>
+          // It is not known yet which commit tx gets to a chain, so a part is to have an output in each one which is published
+          val published = closing.localCommitPublished.toList.map(inOurCommit) ++ (closing.remoteCommitPublished.toList ++ closing.nextRemoteCommitPublished).map(inTheirCommit)
+          val isOtherKindPublished = closing.futureRemoteCommitPublished.nonEmpty || closing.revokedCommitPublished.nonEmpty || closing.mutualClosePublished.nonEmpty
+          if (published.isEmpty || isOtherKindPublished) Set.empty[UpdateAddHtlc] else published.reduce(_ intersect _)
+      }
+
+      // A preimage is used in a closed channel only for an HTLC which their latest commit tx has, so the same is asked here
+      collectible.filter(add => closing.commitments.latestReducedRemoteSpec.findOutgoingHtlcById(add.id).isDefined)
+    }
+
     // A script of such an output has no last block for a preimage, so this is a rule of a wallet and not of a protocol: a channel is not kept forever for an output which nobody takes
     // A peer could take outputs of all these HTLCs back long ago, and a payment which we relay is resolved further well before that, so a preimage which comes now is most likely of no use
     val fulfillWaitBlocks: Int = LNParams.blocksPerDay * 14

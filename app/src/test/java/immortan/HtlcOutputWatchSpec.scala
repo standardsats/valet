@@ -13,7 +13,7 @@ import fr.acinq.eclair.channel.Helpers.Closing
 import fr.acinq.eclair.channel._
 import fr.acinq.eclair.transactions.RemoteFulfill
 import fr.acinq.eclair.MilliSatoshi
-import fr.acinq.eclair.wire.{LightningMessage, UpdateAddHtlc, UpdateFulfillHtlc}
+import fr.acinq.eclair.wire.{LightningMessage, UpdateAddHtlc, UpdateFailHtlc, UpdateFulfillHtlc}
 import immortan.crypto.Tools.none
 import immortan.utils.{FeeRates, FeeRatesInfo}
 import org.junit.Assert.{assertEquals, assertFalse, assertTrue}
@@ -469,6 +469,49 @@ class HtlcOutputWatchSpec {
     assertEquals(Vector(theirAdd.channelId), bag.deleted)
     // A peer has paid a fee of that tx, it is not counted as ours
     assertFalse(bag.feeIds contains theirTimeoutTx.txid.toHex)
+  }
+
+  @Test
+  def partOfIncomingPaymentCountsOnlyWhileClosedChannelCanTakeIt: Unit = withWatcher {
+    val theirAdd = theyOfferAndBothSign
+    val theirCommitTx = unrevoked.theirs.localCommit.publishableTxs.commitTx.tx
+    val published = Closing.claimRemoteCommitTxOutputs(unrevoked.ours, unrevoked.ours.remoteCommit, theirCommitTx, unrevoked.harness.fixture.feeEstimator)
+    val Seq(Tuple2(_, outPoint)) = Closing.incomingHtlcOutputs(unrevoked.ours, theirCommitTx)
+    LNParams.blockCount.set(400000L)
+
+    // Their commit tx has an output of a part of an incoming payment, so it counts until a peer takes that output back
+    // Our commit tx is published too and has such an output, but it will never be in a chain once their commit tx is confirmed
+    val ourCommitTx = unrevoked.ours.localCommit.publishableTxs.commitTx.tx
+    val ourPublished = Closing.claimCurrentLocalCommitTxOutputs(unrevoked.ours, ourCommitTx, unrevoked.harness.feeConf)
+    val chan = makeChannel
+    unrevoked.harness.inChannel(chan process DATA_CLOSING(unrevoked.ours, waitingSince = 0L, localCommitPublished = Some(ourPublished), remoteCommitPublished = Some(published)))
+    assertEquals(Set(theirAdd), Set(theirAdd).filter(ChannelMaster.canCollect(_)(chan)))
+    unrevoked.harness.inChannel(chan process confirmed(theirCommitTx))
+    assertEquals(Set(theirAdd), Set(theirAdd).filter(ChannelMaster.canCollect(_)(chan)))
+    unrevoked.harness.inChannel(chan process confirmed(takenBack(outPoint), takenBackAt))
+    assertEquals(Set(theirAdd), chan.data.asInstanceOf[DATA_CLOSING].commitments.crossSignedIncoming.map(_.theirAdd))
+    assertEquals(Set.empty, Set(theirAdd).filter(ChannelMaster.canCollect(_)(chan)))
+  }
+
+  @Test
+  def partWhichPublishedCommitTxDoesNotHaveIsNotCounted: Unit = withWatcher {
+    // We fail a part of an incoming payment and sign that, a peer does not revoke its previous commit tx and publishes a next one which has no such HTLC
+    val theirAdd = theyOfferAndBothSign
+    val fail = UpdateFailHtlc(theirAdd.channelId, theirAdd.id, ByteVector.fill(292)(0))
+    unrevoked.ours = unrevoked.ours.addLocalProposal(fail)
+    unrevoked.theirs = unrevoked.theirs.receiveFail(fail)
+    unrevoked.weSign
+
+    val Left(waiting) = unrevoked.ours.remoteNextCommitInfo
+    val theirNextCommitTx = unrevoked.theirs.localCommit.publishableTxs.commitTx.tx
+    val published = Closing.claimRemoteCommitTxOutputs(unrevoked.ours, waiting.nextRemoteCommit, theirNextCommitTx, unrevoked.harness.fixture.feeEstimator)
+    assertEquals(Nil, Closing.incomingHtlcOutputs(unrevoked.ours, theirNextCommitTx))
+
+    // A state of a channel still has that part, but a preimage would get nothing for it: a payment is not to be taken as paid by a sum with it
+    val chan = makeChannel
+    unrevoked.harness.inChannel(chan process DATA_CLOSING(unrevoked.ours, waitingSince = 0L, nextRemoteCommitPublished = Some(published)))
+    assertEquals(Set(theirAdd), unrevoked.ours.crossSignedIncoming.map(_.theirAdd))
+    assertEquals(Set.empty, Set(theirAdd).filter(ChannelMaster.canCollect(_)(chan)))
   }
 
   @Test
