@@ -36,6 +36,12 @@ object ChannelMaster {
   type TxConfirmedAtOpt = Option[TxConfirmedAt]
 
   type OutgoingAdds = Iterable[UpdateAddHtlc]
+
+  // A payment is taken as paid and its preimage is revealed by a sum of its parts, so a part in a closed channel is counted only if that channel can still take it on chain
+  def canCollect(add: UpdateAddHtlc)(chan: Channel): Boolean = chan.data match {
+    case closing: DATA_CLOSING => Helpers.Closing.collectibleIncomingHtlcs(closing).contains(add)
+    case _ => true
+  }
   type ReasonableResolutions = Iterable[ReasonableResolution]
   type ReasonableTrampolines = Iterable[ReasonableTrampoline]
   type ReasonableLocals = Iterable[ReasonableLocal]

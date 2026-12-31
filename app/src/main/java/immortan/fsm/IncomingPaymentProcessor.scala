@@ -68,7 +68,9 @@ class IncomingPaymentReceiver(val fullTag: FullPaymentTag, cm: ChannelMaster) ex
       // Important: when creating new invoice we SPECIFICALLY DO NOT put a preimage into preimage storage
       // we only do that once we reveal a preimage, thus letting us know that we have already revealed it on restart
       // having PaymentStatus.SUCCEEDED in payment db is not enough because that table does not get included in backup
-      lastAmountIn = adds.foldLeft(0L.msat)(_ + _.add.amountMsat)
+      // A part in a closed channel is counted only if that channel can still take it on chain: an amount of any other part would be lost once a preimage is revealed
+      // Each part is still fulfilled or failed as before, whatever is counted here
+      lastAmountIn = adds.filter(local => cm.all.get(local.add.channelId) forall ChannelMaster.canCollect(local.add)).foldLeft(0L.msat)(_ + _.add.amountMsat)
 
       paymentInfoOpt match {
         case None => cm.getPreimageMemo.get(fullTag.paymentHash).toOption match {
